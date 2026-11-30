@@ -1,0 +1,325 @@
+{
+  "updated": "2026-11-30",
+  "currency": "USD",
+  "office_hours": "Monday-Friday, 10 AM-4 PM Eastern; after-hours appointments by confirmation.",
+  "groups": [
+    {
+      "title": "Tax preparation",
+      "slug": "tax-preparation",
+      "rows": [
+        [
+          "Personal federal return",
+          "From $500",
+          "One household, one federal Form 1040 and one tax year; agreed routine schedules."
+        ],
+        [
+          "Self-employed federal return",
+          "From $750",
+          "Personal return plus one agreed Schedule C. Do not add the $500 package again."
+        ],
+        [
+          "Business entity federal return",
+          "From $1,500",
+          "One agreed entity return and tax year; classification and owner schedules reviewed. Owner personal returns are separate."
+        ],
+        [
+          "Other tax work",
+          "Written quote",
+          "Additional states, years, amended returns, extra businesses, bookkeeping cleanup and specialist work."
+        ]
+      ],
+      "note": "Your assigned preparer, scope, fee and secure document instructions are confirmed before work begins. Office and virtual use the same starting rates. Taxes owed, penalties, interest and separately agreed third-party charges are excluded. A consultation request does not confirm preparation or filing availability."
+    },
+    {
+      "title": "Notary and signing services",
+      "slug": "notary",
+      "rows": [
+        [
+          "Office notarization",
+          "$10 per ordinary notarial act",
+          "Applicable statutory exemptions honored."
+        ],
+        [
+          "Mobile notary",
+          "$65 travel + $10 per ordinary act",
+          "One ordinary act with travel: $75; dispatch and location confirmed."
+        ],
+        [
+          "Remote online notarization",
+          "$25 per online notarial act",
+          "Subject to identity, document, technology and receiving-party eligibility."
+        ],
+        [
+          "Loan/title signing support",
+          "From $150",
+          "Defined package; notarial acts, printing, scanbacks and any travel itemized."
+        ],
+        [
+          "Attorney-prepared estate signing coordination",
+          "From $100",
+          "Notarial acts, travel and witnesses separate; no document drafting or legal advice."
+        ],
+        [
+          "Witness coordination",
+          "$25 per arranged witness",
+          "First hour; eligibility and additional time confirmed."
+        ],
+        [
+          "Employer-authorized I-9 support",
+          "$35 service fee",
+          "Add $65 travel when mobile. This is employer verification, not notarization."
+        ],
+        [
+          "Business notary plans",
+          "$1,500 / $3,000 / $5,000 monthly",
+          "30 / 75 / 150 office or online acts respectively; separate plan terms and allowances apply."
+        ]
+      ],
+      "note": "BMS directly provides notary services through commissioned notaries. Travel and other optional services are separately accepted. No after-hours surcharge is added automatically. Business plans exclude travel, complete signing packages, witnesses, printing, apostilles and outside charges."
+    },
+    {
+      "title": "Apostille services",
+      "slug": "apostille",
+      "rows": [
+        [
+          "Standard Florida document handling",
+          "$150 first document",
+          "Document review for submission, administrative preparation and handling within the agreed route."
+        ],
+        [
+          "Additional document",
+          "$50 each",
+          "Same submission route and destination."
+        ],
+        [
+          "Government charge",
+          "Separate at applicable rate",
+          "Florida ordinarily $10 per document; qualifying clerk-certified records requesting an apostille generally $20. Confirm the exact record and route."
+        ],
+        [
+          "Shipping, courier and other jurisdictions",
+          "Written quote",
+          "Postage, record acquisition, translations, federal, other-state and consular routes are additional."
+        ]
+      ],
+      "note": "BMS directly provides apostille submission and document-handling services. Government authorities issue apostilles. Government charges, shipping and outside costs are separate. No government approval or completion date is guaranteed."
+    },
+    {
+      "title": "Meeting room and day office",
+      "slug": "meeting-room",
+      "rows": [
+        [
+          "Hourly private room",
+          "$45/hour",
+          "Two-hour minimum ($90). Up to six people total."
+        ],
+        [
+          "Full day",
+          "$165",
+          "Confirmed reservation within 6 AM-6 PM Eastern; seven-day room window is separate from staffed office hours."
+        ],
+        [
+          "Printing",
+          "$0.25 B&W / $1 color per page",
+          "Requested and agreed separately."
+        ],
+        [
+          "Scanning, coffee and breakfast",
+          "Written quote",
+          "Advance request, capacity and availability confirmed."
+        ]
+      ],
+      "note": "Private meeting/day-office space; guest Wi-Fi, TV and whiteboard are listed room amenities. Confirm access, equipment readiness, suitability, terms and payment before booking. No overnight stay, mail service or use as a business registration address is included."
+    },
+    {
+      "title": "Sales and business consulting",
+      "slug": "business-consulting",
+      "rows": [
+        [
+          "Executive strategy session",
+          "$350",
+          "90 minutes."
+        ],
+        [
+          "Business and sales consulting",
+          "$175/hour",
+          "One-hour minimum."
+        ],
+        [
+          "Implementation / administrative coordination",
+          "$125/hour",
+          "Two-hour minimum."
+        ],
+        [
+          "Consulting block",
+          "$1,500",
+          "Ten prepaid hours, use within 90 days."
+        ],
+        [
+          "Business Foundations",
+          "$2,500-$5,000",
+          "Up to 20 scoped consulting/coordination hours."
+        ],
+        [
+          "Business Setup and Launch",
+          "$10,000-$25,000+",
+          "Typically 60-125 scoped hours; complex expansion custom from $25,000+."
+        ],
+        [
+          "Sales Strategy Intensive",
+          "$2,500",
+          "Up to 12 hours over an agreed 2-3 week scope."
+        ],
+        [
+          "Sales System Implementation",
+          "$5,000-$10,000",
+          "Typically 25-50 hours; CRM, sales process and team rollout."
+        ],
+        [
+          "Team Sales Training",
+          "From $1,500",
+          "One half-day workshop, up to eight participants."
+        ],
+        [
+          "Fractional Sales Support",
+          "$2,500/month",
+          "Up to ten hours; expanded support $4,500/month for up to 20 hours."
+        ],
+        [
+          "Formation filing coordination",
+          "From $450",
+          "One entity; clerical coordination."
+        ],
+        [
+          "Authorized EIN assistance",
+          "$150",
+          "Optional administrative help. The IRS issues EINs free."
+        ],
+        [
+          "Website setup",
+          "From $2,500",
+          "Up to five core pages; scoped build."
+        ],
+        [
+          "Service menu and pricing",
+          "From $750",
+          "Up to ten services/products."
+        ],
+        [
+          "Hiring workflow setup",
+          "From $1,250",
+          "One role."
+        ],
+        [
+          "Grand-opening coordination",
+          "From $1,500",
+          "One event and agreed planning scope."
+        ]
+      ],
+      "note": "Flagship BMS service. Define deliverables, hours, milestones, revision scope and total in writing. Government filings, legal/tax specialists, advertising, software, rent, equipment and other outside expenses are separate unless expressly included. Results and revenue are not guaranteed."
+    },
+    {
+      "title": "Wedding officiant and marriage services",
+      "slug": "weddings",
+      "rows": [
+        [
+          "Office ceremony",
+          "$30 ceremony fee",
+          "Valid, effective Florida marriage license required. No optional assistance is mandatory."
+        ],
+        [
+          "Marriage-license application assistance",
+          "$225 optional",
+          "Private administrative help; clerk issues the license and charges separately."
+        ],
+        [
+          "License assistance plus office ceremony",
+          "$255",
+          "Optional $225 assistance + $30 ceremony; clerk charges excluded."
+        ],
+        [
+          "Local mobile ceremony",
+          "From $205",
+          "$30 ceremony + accepted local travel from $175. Other destinations quoted."
+        ],
+        [
+          "Certified marriage-record coordination",
+          "$150 optional",
+          "Government records, shipping and pickup/delivery separate."
+        ],
+        [
+          "Vow renewal, personalized ceremony and other support",
+          "Written quote",
+          "Optional planning, rehearsal, script, course-provider guidance and travel itemized."
+        ]
+      ],
+      "note": "BMS is a private company. Government license/record fees and venue expenses are separate. Virtual planning is not remote marriage solemnization."
+    },
+    {
+      "title": "Preferred Service Network",
+      "slug": "preferred-network",
+      "rows": [
+        [
+          "BMS coordination",
+          "$65-$99 per agreed job",
+          "Exact fee, scope and payment arrangement confirmed in writing."
+        ],
+        [
+          "Independent provider labor/materials",
+          "Separate provider quote",
+          "Trade, credentials, location and availability reviewed."
+        ],
+        [
+          "Recurring and multi-site coordination",
+          "Written quote",
+          "Define volume, service windows, approval limits and changes."
+        ]
+      ],
+      "note": "Provider acceptance is required. Do not assume guaranteed dispatch, emergency response or automated split payouts. No duplicate coordination charge for a correction or duplicate payment on the same job."
+    },
+    {
+      "title": "Commercial lodging",
+      "slug": "commercial-lodging",
+      "rows": [
+        [
+          "Individual work stay",
+          "Scope-based written quote",
+          "Destination, dates, rooms, guest count and requirements reviewed."
+        ],
+        [
+          "Project teams and group room requests",
+          "Scope-based written quote",
+          "Room block, stay length, changes and coordination scope determine the proposal."
+        ],
+        [
+          "Accommodation and supplier charges",
+          "Separate provider quote",
+          "Room rates, taxes, deposits, cleaning, parking and cancellation/change charges are separate."
+        ]
+      ],
+      "note": "Share destination, dates, room count and requirements for an itemized proposal. Coordination, accommodation and outside charges are identified separately before acceptance. An inquiry does not reserve lodging or authorize a payment."
+    },
+    {
+      "title": "Document and office support",
+      "slug": "document-support",
+      "rows": [
+        [
+          "Printing",
+          "$0.25 B&W / $1 color per page",
+          "Agreed quantity and specifications."
+        ],
+        [
+          "Scanback/return coordination",
+          "From $10 per packet",
+          "Courier and postage additional."
+        ],
+        [
+          "Administrative typing, copying and fax",
+          "Written quote",
+          "Client-supplied instructions; equipment/service availability confirmed."
+        ]
+      ],
+      "note": "Optional support; no legal form selection, legal advice or document drafting. Do not send confidential records through a general inquiry form."
+    }
+  ]
+}
