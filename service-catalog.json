@@ -36,7 +36,7 @@
   },
   {
     "id": "apostille",
-    "label": "Apostille coordination",
+    "label": "Apostille services",
     "family": "notary"
   },
   {
@@ -123,6 +123,11 @@
     "id": "meeting-room",
     "label": "Office & creative space rental",
     "family": "room"
+  },
+  {
+    "id": "commercial-lodging",
+    "label": "Commercial lodging services",
+    "family": "lodging"
   },
   {
     "id": "other",
