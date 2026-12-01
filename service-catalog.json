@@ -125,6 +125,21 @@
     "family": "room"
   },
   {
+    "id": "travel-cruise",
+    "label": "Cruises \u2014 Book Your Getaway with Jenny",
+    "family": "travel"
+  },
+  {
+    "id": "travel-vacation",
+    "label": "Vacations \u2014 Book Your Getaway with Jenny",
+    "family": "travel"
+  },
+  {
+    "id": "travel-honeymoon",
+    "label": "Honeymoons \u2014 Book Your Getaway with Jenny",
+    "family": "travel"
+  },
+  {
     "id": "commercial-lodging",
     "label": "Commercial lodging services",
     "family": "lodging"

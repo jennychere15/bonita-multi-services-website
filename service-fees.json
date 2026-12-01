@@ -278,9 +278,19 @@
       "note": "Provider acceptance is required. Do not assume guaranteed dispatch, emergency response or automated split payouts. No duplicate coordination charge for a correction or duplicate payment on the same job."
     },
     {
-      "title": "Commercial lodging",
+      "title": "Travel & commercial lodging",
       "slug": "commercial-lodging",
       "rows": [
+        [
+          "Cruises and vacation packages",
+          "Supplier-specific quote",
+          "Browse or request options through Jennifer Thervil with Cruise Brothers. Final inclusions, price, deposit and terms confirmed through the booking process."
+        ],
+        [
+          "Honeymoon and celebration travel",
+          "Supplier-specific quote",
+          "Travel quote and any separately agreed planning fee disclosed before acceptance."
+        ],
         [
           "Individual work stay",
           "Scope-based written quote",
@@ -297,7 +307,7 @@
           "Room rates, taxes, deposits, cleaning, parking and cancellation/change charges are separate."
         ]
       ],
-      "note": "Share destination, dates, room count and requirements for an itemized proposal. Coordination, accommodation and outside charges are identified separately before acceptance. An inquiry does not reserve lodging or authorize a payment."
+      "note": "Cruise and vacation bookings: Jennifer Thervil, independent travel advisor affiliated with Cruise Brothers, Fla. Seller of Travel Reg. No. ST38316. Hosted booking site: https://bookyourgetawaywithjenny.cruisebrothers.com/cb/ . Commercial lodging fees and outside charges are separately agreed; proposed fixed BMS rates are not active offers. An inquiry does not reserve travel or authorize payment."
     },
     {
       "title": "Document and office support",
