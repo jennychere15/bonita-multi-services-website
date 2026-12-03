@@ -148,5 +148,15 @@
     "id": "other",
     "label": "Help choosing a BMS service",
     "family": "other"
+  },
+  {
+    "id": "translation",
+    "label": "Certified document translation inquiry",
+    "family": "translation"
+  },
+  {
+    "id": "translation-sworn",
+    "label": "Country-specific sworn translation inquiry",
+    "family": "translation"
   }
 ]

@@ -1,5 +1,5 @@
 {
-  "updated": "2026-11-30",
+  "updated": "2026-12-03",
   "currency": "USD",
   "office_hours": "Monday-Friday, 10 AM-4 PM Eastern; after-hours appointments by confirmation.",
   "groups": [
@@ -103,6 +103,28 @@
         ]
       ],
       "note": "BMS directly provides apostille submission and document-handling services. Government authorities issue apostilles. Government charges, shipping and outside costs are separate. No government approval or completion date is guaranteed."
+    },
+    {
+      "title": "Document translation coordination",
+      "slug": "translation",
+      "rows": [
+        [
+          "Standard certified translation",
+          "$150 minimum order",
+          "Language pair, document length and recipient requirements reviewed; written project quote."
+        ],
+        [
+          "Country-specific sworn translation",
+          "$215 minimum order",
+          "Destination-country requirements and authorized translator availability confirmed before acceptance."
+        ],
+        [
+          "Rush, hard copies and delivery",
+          "Written quote",
+          "Priority production, special formats, apostille-certificate translation and shipping priced per project."
+        ]
+      ],
+      "note": "Minimums apply to the translation order, not each page, and are not additional charges on top of the quoted translation subtotal. Final scope, provider, certification, delivery and total are confirmed before work. Apostille/government charges are separate. Do not upload sensitive documents to a general inquiry form."
     },
     {
       "title": "Meeting room and day office",
