@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { createFunding } from './funding.js';
 import Stripe from 'stripe';
 import { openStore } from './store.js';
 import { createApp } from './app.js';
@@ -51,6 +52,10 @@ if (roomStripe) {
 const db = openStore(process.env.DATABASE_PATH || './data/payments.sqlite');
 const notifications = createNotifications({ db, config });
 const app = createApp({ db, stripe, roomStripe, oauthStripe, config, notifications });
+// Funding staging uses a separate database and can never affect payment intake.
+let funding;
+try { funding = createFunding({ env: {...process.env, PAYMENT_MODE:config.paymentMode} }); }
+catch { console.error('BMS funding intake setup unavailable; funding paused'); funding = createFunding({ env: {} }); }
 const emailTimer = setInterval(() => notifications.flush().catch(() => console.error('BMS email queue unavailable')), 1000);
 emailTimer.unref();
 const server = http.createServer(async (req, res) => {
@@ -68,7 +73,7 @@ const server = http.createServer(async (req, res) => {
       method: req.method, headers: req.headers,
       ...(!['GET', 'HEAD'].includes(req.method) ? { body: Buffer.concat(chunks) } : {})
     });
-    const response = await app(request);
+    const response = (await funding.handle(request)) || await app(request);
     res.writeHead(response.status, Object.fromEntries(response.headers));
     res.end(Buffer.from(await response.arrayBuffer()));
   } catch { res.writeHead(500).end('Request unavailable'); }
