@@ -15,7 +15,7 @@ try{
   const at=flags.indexOf('--lead-id');
   await routeReviewed({db,config,api:closeAdapter({key:process.env.FUNDING_CLOSE_API_KEY}),receipt,reviewed:flags.includes('--reviewed'),existingLeadId:at>=0?flags[at+1]:undefined,newReviewed:flags.includes('--new-reviewed'),opportunity:flags.includes('--opportunity')});console.log('Reviewed receipt routed; no message sent.')
  }else if(action==='close-local'&&flags.includes('--reviewed')){
-  const row=one();if(!row||!['pending','routed','reconcile'].includes(row.state))throw Error('Not eligible; reconcile active writes first');
-  db.prepare("UPDATE funding_inquiries SET state='closed',resolved=?,step='closed by operator' WHERE receipt=?").run(new Date().toISOString(),receipt);console.log('Closed locally; no communication sent.');
+  const row=one();if(!row||!['pending','routed'].includes(row.state))throw Error('Not eligible; reconcile uncertain writes before closeout');
+  if(db.prepare("UPDATE funding_inquiries SET state='closed',resolved=?,step='closed by operator' WHERE receipt=? AND state IN ('pending','routed')").run(new Date().toISOString(),receipt).changes!==1)throw Error('Receipt changed; review again');console.log('Closed locally; no communication sent.');
  }else throw Error('Use summary, inbox, review <receipt>, route <receipt> --reviewed [--lead-id id | --new-reviewed] [--opportunity], or close-local <receipt> --reviewed');
 }finally{db.close()}

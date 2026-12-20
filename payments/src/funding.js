@@ -8,6 +8,10 @@ const CHANNELS=['google','bing','linkedin','facebook','instagram','nextdoor','em
 const KEYS='request_id audience name email organization phone preferred_contact topic consent consent_version channel website'.split(' ').sort().join('|');
 const eastDay=t=>new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'}).format(t);
 class Invalid extends Error{}
+class Capacity extends Error{}
+// Proposed caps: aggregate only (no IP addresses, device IDs, or external trackers).
+const DAILY_NEW_LIMIT=200, PENDING_LIMIT=1000, DAILY_METRIC_LIMIT=20000;
+const integerCount=(db,sql,...params)=>Number(db.prepare(sql).get(...params).n);
 const check=(x)=>{if(!x)throw new Invalid('invalid inquiry')};
 function inputString(p,k,max,required=true){check(typeof p[k]==='string'&&p[k].length<=max&&!/[\x00-\x1f\x7f]/.test(p[k]));const v=p[k].trim();check(!required||v.length);return v}
 export function validate(p){
@@ -30,12 +34,20 @@ export function openFundingStore(path,{recover=false}={}){
  db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
  CREATE TABLE IF NOT EXISTS funding_inquiries (receipt TEXT PRIMARY KEY,received TEXT NOT NULL,day TEXT NOT NULL,audience TEXT NOT NULL,channel TEXT NOT NULL,payload TEXT NOT NULL,fingerprint TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',lead_id TEXT,task_id TEXT,opportunity_id TEXT,step TEXT,resolved TEXT);
  CREATE UNIQUE INDEX IF NOT EXISTS funding_daily_identity ON funding_inquiries(day,fingerprint);
- CREATE TABLE IF NOT EXISTS funding_metrics(day TEXT NOT NULL,channel TEXT NOT NULL,event TEXT NOT NULL,count INTEGER NOT NULL,PRIMARY KEY(day,channel,event));`);
+ CREATE TABLE IF NOT EXISTS funding_metrics(day TEXT NOT NULL,channel TEXT NOT NULL,event TEXT NOT NULL,count INTEGER NOT NULL,PRIMARY KEY(day,channel,event));
+ CREATE TABLE IF NOT EXISTS funding_daily_limits(day TEXT NOT NULL,kind TEXT NOT NULL,count INTEGER NOT NULL,PRIMARY KEY(day,kind));
+ CREATE INDEX IF NOT EXISTS funding_queue_state ON funding_inquiries(state);`);
  // A crash during routing means the remote outcome may be uncertain.
  if(recover)db.prepare("UPDATE funding_inquiries SET state='reconcile',step='interrupted write' WHERE state='routing'").run();
  return db;
 }
 function transaction(db,fn){db.exec('BEGIN IMMEDIATE');try{const result=fn();db.exec('COMMIT');return result}catch(e){db.exec('ROLLBACK');throw e}}
+// Persistent caps survive a restart and local receipt deletion.
+function useDailyQuota(db,day,kind,limit){
+ const count=integerCount(db,'SELECT COALESCE(SUM(count),0) AS n FROM funding_daily_limits WHERE day=? AND kind=?',day,kind);
+ if(count>=limit)throw new Capacity('daily capacity');
+ db.prepare('INSERT INTO funding_daily_limits VALUES(?,?,1) ON CONFLICT(day,kind) DO UPDATE SET count=count+1').run(day,kind);
+}
 const bump=(db,day,channel,event)=>db.prepare('INSERT INTO funding_metrics VALUES(?,?,?,1) ON CONFLICT(day,channel,event) DO UPDATE SET count=count+1').run(day,channel,event);
 export function createFunding({env={},db=null,now=Date.now}={}){
  const mode=env.FUNDING_MODE||'disabled', staging=mode==='staging';
@@ -54,12 +66,14 @@ export function createFunding({env={},db=null,now=Date.now}={}){
       if(before){check(before.payload===payload);return {accepted:true,duplicate:true,receipt:p.request_id}}
       const old=db.prepare('SELECT payload FROM funding_inquiries WHERE day=? AND fingerprint=?').get(day,fp);
       if(old){const original=JSON.parse(old.payload);check(['name','organization','phone','preferred_contact','topic'].every(k=>original[k]===p[k]));return {accepted:true,duplicate:true}}
+      if(integerCount(db,"SELECT count(*) AS n FROM funding_inquiries WHERE state IN ('pending','routing','reconcile')")>=PENDING_LIMIT)throw new Capacity('review queue capacity');
+      useDailyQuota(db,day,'new',DAILY_NEW_LIMIT);
       db.prepare('INSERT INTO funding_inquiries(receipt,received,day,audience,channel,payload,fingerprint) VALUES(?,?,?,?,?,?,?)').run(p.request_id,new Date(time).toISOString(),day,p.audience,p.channel,payload,fp);
       if(metrics)bump(db,day,p.channel,'accepted_'+p.audience);
       return {accepted:true,receipt:p.request_id,duplicate:false};
     })
  }
- function recordMetric(p){if(!enabled||!metrics||!db)throw Error('metrics paused');check(p&&Object.keys(p).sort().join('|')==='channel|event'&&['page_view','inquiry_open'].includes(p.event)&&CHANNELS.includes(p.channel));bump(db,eastDay(now()),p.channel,p.event);return{ok:true}}
+ function recordMetric(p){if(!enabled||!metrics||!db)throw Error('metrics paused');check(p&&Object.keys(p).sort().join('|')==='channel|event'&&['page_view','inquiry_open'].includes(p.event)&&CHANNELS.includes(p.channel));const day=eastDay(now());return transaction(db,()=>{useDailyQuota(db,day,'metric',DAILY_METRIC_LIMIT);bump(db,day,p.channel,p.event);return{ok:true}})}
  const rate=(k,limit)=>{const minute=Math.floor(now()/60000),prior=guards.get(k);const count=prior?.minute===minute?prior.count+1:1;guards.set(k,{minute,count});return count<=limit}
  function response(status,value,origin){return new Response(status===204?null:JSON.stringify(value),{status,headers:{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff',...(origin?{'Access-Control-Allow-Origin':origin,'Vary':'Origin','Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':staging?'Content-Type, X-BMS-Funding-Test':'Content-Type'}:{})}})}
  async function handle(request){
@@ -75,14 +89,14 @@ export function createFunding({env={},db=null,now=Date.now}={}){
    check(request.headers.get('content-type')?.split(';')[0]==='application/json');
    const raw=await request.text();check(Buffer.byteLength(raw)>0&&Buffer.byteLength(raw)<=4096);
    const payload=JSON.parse(raw);if(staging&&path.endsWith('/inquiries'))check(typeof payload.email==='string'&&/@example\.org$/i.test(payload.email)&&/^Sample /i.test(payload.name));return response(200,path.endsWith('/metric')?recordMetric(payload):accept(payload),origin);
-  }catch(e){return e instanceof Invalid||e instanceof SyntaxError?response(400,{error:'invalid contact request; please call the office if needed'},origin):response(503,{error:'receipt not confirmed'},origin)}
+  }catch(e){return e instanceof Capacity?response(429,{error:'inquiry capacity reached; please contact the office'},origin):e instanceof Invalid||e instanceof SyntaxError?response(400,{error:'invalid contact request; please call the office if needed'},origin):response(503,{error:'receipt not confirmed'},origin)}
  }
  return {handle,accept,recordMetric,db,summary:()=>({counts:db?.prepare('SELECT day,channel,event,count FROM funding_metrics ORDER BY day,channel,event').all()||[],queue:db?.prepare('SELECT audience,state,count(*) AS count FROM funding_inquiries GROUP BY audience,state').all()||[]})};
 }
 const validId=(id,prefix)=>typeof id==='string'&&new RegExp('^'+prefix+'_[A-Za-z0-9]+$').test(id);
 const nextReview=timestamp=>{for(let t=timestamp+2*3600000;t<timestamp+8*86400000;t+=15*60000){const x=Object.fromEntries(new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',weekday:'short',hour:'2-digit',hourCycle:'h23'}).formatToParts(t).map(p=>[p.type,p.value]));if(!['Sat','Sun'].includes(x.weekday)&&+x.hour>=10&&+x.hour<16)return new Date(t).toISOString()}throw Error('review window')};
 export function closeAdapter({key,fetcher=fetch}){
- return async(method,path,body)=>{if(!key)throw Error('Close credential missing');let r;try{r=await fetcher('https://api.close.com/api/v1/'+path,{method,headers:{Authorization:'Basic '+Buffer.from(key+':').toString('base64'),'Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{}),signal:AbortSignal.timeout(15000)});}catch{throw Error('Close request uncertain')}
+ return async(method,path,body)=>{if(!key)throw Error('Close credential missing');let r;try{r=await fetcher('https://api.close.com/api/v1/'+path,{method,headers:{Authorization:'Basic '+Buffer.from(key+':').toString('base64'),'Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{}),redirect:'error',signal:AbortSignal.timeout(15000)});}catch{throw Error('Close request uncertain')}
  if(!r.ok)throw Error('Close HTTP '+r.status);return await r.json()};
 }
 // Manual reviewed routing only. Never call this from public form routes.

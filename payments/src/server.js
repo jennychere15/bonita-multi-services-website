@@ -67,15 +67,19 @@ const emailTimer = setInterval(() => notifications.flush().catch(() => console.e
 emailTimer.unref();
 const server = http.createServer(async (req, res) => {
   try {
-    const chunks = []; let size = 0;
-    for await (const chunk of req) {
-      size += chunk.length;
-      if (size > 262144) { res.writeHead(413).end('Request too large'); return; }
-      chunks.push(chunk);
-    }
     const path = req.url || '/';
     // Ignore untrusted Host and forwarded headers when constructing request URLs.
     if (!path.startsWith('/') || path.startsWith('//')) { res.writeHead(400).end(); return; }
+    const pathname = new URL(config.baseUrl + path).pathname;
+    const isFunding = ['/api/funding/inquiries','/api/funding/metric'].includes(pathname);
+    // Apply the smaller limit before buffering funding requests; leave payment limits unchanged.
+    const bodyLimit = isFunding ? 4096 : 262144;
+    const chunks = []; let size = 0;
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > bodyLimit) { res.writeHead(413).end('Request too large'); return; }
+      chunks.push(chunk);
+    }
     const request = new Request(config.baseUrl + path, {
       method: req.method, headers: req.headers,
       ...(!['GET', 'HEAD'].includes(req.method) ? { body: Buffer.concat(chunks) } : {})
