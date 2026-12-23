@@ -1,5 +1,13 @@
 "use strict";
 (() => {
+ const holidayDates=new Set(["2026-12-23","2026-12-24","2026-12-25","2026-12-30","2026-12-31","2027-01-01"]);
+ const holidayNotice="Holiday Operating Hours: Bonita Multi-Services LLC and Quick Notary Public LLC will be closed December 23–25, December 30–31, and January 1 in observance of the holiday season. We will be open December 28–29 from 10 AM to 4 PM and resume our regular business hours on Monday, January 4, 2027. Thank you for your continued support. We wish you and your family a Merry Christmas and a prosperous New Year!";
+ const holidayAck="Thank you for contacting us. Our office is currently closed for the holidays. You are welcome to submit your inquiry or request an appointment for our next available business day. We look forward to assisting you and wish you a wonderful holiday season!";
+ const holidayToday=()=>{const p=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());const part=t=>p.find(x=>x.type===t).value;return part('year')+'-'+part('month')+'-'+part('day');};
+ const isHolidayNoticePeriod=()=>holidayToday()>='2026-12-23'&&holidayToday()<='2027-01-03';
+
+ if(isHolidayNoticePeriod()){const notice=document.createElement('aside');notice.setAttribute('role','note');notice.style.cssText='background:#fff5d8;color:#172943;border:1px solid #e2c775;padding:0.9rem 1.1rem;line-height:1.5;text-align:center;margin:0;';notice.textContent=holidayNotice;const header=document.querySelector('header');if(header)header.after(notice);else document.body.prepend(notice);}
+
  const catalog=[{"id": "notary-office", "label": "In-office notary", "family": "notary"}, {"id": "notary-mobile", "label": "Mobile notary", "family": "notary"}, {"id": "notary-online", "label": "Remote online notarization", "family": "notary"}, {"id": "notary-signing", "label": "Document signing services", "family": "notary"}, {"id": "notary-estate", "label": "Attorney-prepared document signing", "family": "notary"}, {"id": "notary-witness", "label": "Witness coordination", "family": "notary"}, {"id": "notary-i9", "label": "Employer-authorized I-9 support", "family": "notary"}, {"id": "apostille", "label": "Apostille services", "family": "notary"}, {"id": "tax-preparation", "label": "Tax preparation inquiry", "family": "tax"}, {"id": "tax-personal", "label": "Personal income tax preparation", "family": "tax"}, {"id": "tax-business", "label": "Business income tax preparation", "family": "tax"}, {"id": "preferred-network", "label": "Request a preferred vendor", "family": "network"}, {"id": "preferred-network-business", "label": "Business and facility service coordination", "family": "network"}, {"id": "vendor-application", "label": "Apply to the Preferred Vendor Network", "family": "vendor"}, {"id": "business-setup", "label": "Business setup and launch", "family": "consulting"}, {"id": "business-consulting", "label": "Business consulting and expansion", "family": "consulting"}, {"id": "sales-consulting", "label": "Sales strategy, implementation and training", "family": "consulting"}, {"id": "wedding-office", "label": "In-office wedding ceremony", "family": "wedding"}, {"id": "wedding-mobile", "label": "Mobile and destination wedding ceremony", "family": "wedding"}, {"id": "wedding-vows", "label": "Vow renewal or personalized ceremony", "family": "wedding"}, {"id": "marriage-registration", "label": "Marriage-license application assistance", "family": "wedding"}, {"id": "marriage-record", "label": "Certified marriage-record coordination", "family": "wedding"}, {"id": "premarital-guidance", "label": "Premarital course provider guidance", "family": "wedding"}, {"id": "wedding-provider", "label": "Apply as a wedding provider", "family": "wedding-vendor"}, {"id": "meeting-room", "label": "Office & creative space rental", "family": "room"}, {"id": "travel-cruise", "label": "Cruises \u2014 Book Your Getaway with Jenny", "family": "travel"}, {"id": "travel-vacation", "label": "Vacations \u2014 Book Your Getaway with Jenny", "family": "travel"}, {"id": "travel-honeymoon", "label": "Honeymoons \u2014 Book Your Getaway with Jenny", "family": "travel"}, {"id": "commercial-lodging", "label": "Commercial lodging services", "family": "lodging"}, {"id": "other", "label": "Help choosing a BMS service", "family": "other"}, {"id": "translation", "label": "Certified document translation inquiry", "family": "translation"}, {"id": "translation-sworn", "label": "Country-specific sworn translation inquiry", "family": "translation"}];
  const travelURL='https://bookyourgetawaywithjenny.cruisebrothers.com/cb/';
  const byId=new Map(catalog.map(item=>[item.id,item]));
@@ -17,6 +25,10 @@
   description.addEventListener('input',()=>description.setCustomValidity(''));
  }
  if(!booking)return;
+ const preferredDate=booking.elements.preferred_date;
+ function checkHolidayDate(){if(preferredDate)preferredDate.setCustomValidity(holidayDates.has(preferredDate.value)?'Our office is closed on this date. Choose another date, or leave this blank to request future service.':'');}
+ if(preferredDate){preferredDate.addEventListener('input',checkHolidayDate);preferredDate.addEventListener('change',checkHolidayDate);}
+
  const service=booking.elements.requested_service,description=booking.elements.service_description;
  const query=new URLSearchParams(location.search);if(byId.has(query.get('service')))service.value=query.get('service');
  const taxMode=document.createElement('label');
@@ -35,7 +47,7 @@
  let sent=false,sending=false;
  description.addEventListener('input',()=>description.setCustomValidity(''));
  booking.addEventListener('submit',async event=>{
-  event.preventDefault();if(sent||sending)return;
+  event.preventDefault();if(sent||sending)return;checkHolidayDate();
   description.setCustomValidity(description.value.trim()?'':'Please briefly describe the service you need.');if(!booking.reportValidity())return;
   const item=byId.get(service.value);if(!item)return;
   const data=Object.fromEntries(new FormData(booking)),status=document.getElementById('bms-booking-status'),button=booking.querySelector('button[type=submit]'),fallback=document.getElementById('bms-booking-fallback');
@@ -45,7 +57,7 @@
   try{
    const response=await fetch('https://bms-provider-payments.onrender.com/api/notary/inquiries',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(25000)});
    const result=await response.json();if(!response.ok||!result.id)throw Error('Receipt could not be confirmed.');
-   sent=true;status.textContent='Your request has been received. Continue below to complete scheduling.';button.textContent='Service details received';
+   sent=true;status.textContent=holidayDates.has(holidayToday())?'Your request has been received. '+holidayAck:'Your request has been received. Continue below to complete scheduling.';button.textContent='Service details received';
    const box=document.getElementById('bms-booking-next'),link=document.getElementById('bms-schedule-link');
    const notaryKind={'notary-office':'office','notary-mobile':'mobile','notary-online':'online','apostille':'apostille'};
    if(notaryKind[item.id]){link.href='https://bms-provider-payments.onrender.com/notary-book?kind='+notaryKind[item.id];link.textContent=item.id==='apostille'?'Choose your apostille service':'Choose your notary appointment ';}
