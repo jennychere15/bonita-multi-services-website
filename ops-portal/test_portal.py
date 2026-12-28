@@ -4,7 +4,7 @@ import server
 from datetime import date,timedelta
 class Flow(unittest.TestCase):
  def setUp(self):
-  self.tmp=tempfile.TemporaryDirectory();server.DB=str(Path(self.tmp.name)/'test.sqlite3');server.ADMIN='test-only-'+('x'*32);server.init()
+  self.tmp=tempfile.TemporaryDirectory();server.DB=str(Path(self.tmp.name)/'test.sqlite3');server.ADMIN='test-only-'+('x'*32);server.OWNER='owner-test-'+('y'*32);server.MODE='sandbox';server.MERCHANTS={'BMS':'acct_testBMS','QNP':'acct_testQNP'};server.init()
   self.http=server.ThreadingHTTPServer(('127.0.0.1',0),server.Handler);self.thread=threading.Thread(target=self.http.serve_forever,daemon=True);self.thread.start();self.base='http://127.0.0.1:'+str(self.http.server_port)
  def tearDown(self):self.http.shutdown();self.http.server_close();self.tmp.cleanup()
  def req(self,path,data=None,token=None,expected=200):
@@ -23,24 +23,30 @@ class Flow(unittest.TestCase):
   self.req('/api/staff',expected=403)
   self.req('/api/provider/approve',dict(id=p),server.ADMIN,400)
   approve=dict(id=p,credentials=True,agreement=True,insurance=True,payout_ready=True,owner_approved=True,expiry=(date.today()+timedelta(days=365)).isoformat(),reference='fictional-review',rate=10000)
-  t=self.req('/api/provider/approve',approve,server.ADMIN)['provider_token']
-  def action(a,expected=200,**v):return self.req('/api/job',dict(id=j,action=a,**v),server.ADMIN,expected)
+  self.req('/api/provider/approve',approve,server.ADMIN,400)
+  t=self.req('/api/provider/approve',approve,server.OWNER)['provider_token']
+  def action(a,expected=200,auth=None,**v):return self.req('/api/job',dict(id=j,action=a,**v),auth or server.ADMIN,expected)
   action('offer',400,provider_id=p)
   action('quote',400,quote=8000,cost=10000,fees=1000,customer_agreed=True,lawful_scope=True)
   action('quote',quote=25000,cost=10000,fees=1000,customer_agreed=True,lawful_scope=True)
-  action('verify_payment',400,reference='fictional-payment',amount=25000,brand='BMS',settled=True)
-  action('verify_payment',reference='fictional-payment',amount=25000,brand='QNP',settled=True)
+  action('verify_payment',400,reference='fictional-payment',amount=25000,brand='BMS',settled=True,no_dispute=True,merchant_account='acct_testBMS')
+  action('verify_payment',reference='fictional-payment',amount=25000,brand='QNP',settled=True,no_dispute=True,merchant_account='acct_testQNP')
   action('offer',provider_id=p)
   offer=self.req('/api/provider',token=t)['offers'][0];self.assertNotIn('email',offer);self.assertNotIn('contact',offer)
   self.req('/api/provider/respond',dict(id=j,action='decline'),t)
   action('start',400);action('offer',provider_id=p)
   self.req('/api/provider/respond',dict(id=j,action='accept'),t);action('start')
-  action('approve_payout',400,reference='fictional-owner',owner_approved=True,no_dispute=True)
+  action('approve_payout',400,auth=server.OWNER,reference='fictional-owner',owner_approved=True,no_dispute=True,settled=True)
   action('complete',reference='fictional-qa',verified=True)
-  action('approve_payout',reference='fictional-owner',owner_approved=True,no_dispute=True)
-  action('record_payout',400,reference='fictional-payout',amount=9999,brand='QNP',actual_remittance=True)
-  action('record_payout',reference='fictional-payout',amount=10000,brand='QNP',actual_remittance=True)
-  action('record_payout',400,reference='fictional-payout',amount=10000,brand='QNP',actual_remittance=True)
+  action('approve_payout',400,reference='fictional-owner',owner_approved=True,no_dispute=True,settled=True)
+  action('approve_payout',auth=server.OWNER,reference='fictional-owner',owner_approved=True,no_dispute=True,settled=True)
+  action('hold',reference='fictional-dispute')
+  action('record_payout',400,auth=server.OWNER,reference='fictional-payout',amount=10000,brand='QNP',actual_remittance=True,no_dispute=True,settled=True)
+  action('release_hold',auth=server.OWNER,reference='fictional-resolution',no_dispute=True,settled=True)
+  action('approve_payout',auth=server.OWNER,reference='fictional-owner-second',owner_approved=True,no_dispute=True,settled=True)
+  action('record_payout',400,auth=server.OWNER,reference='fictional-payout',amount=9999,brand='QNP',actual_remittance=True,no_dispute=True,settled=True)
+  action('record_payout',auth=server.OWNER,reference='fictional-payout',amount=10000,brand='QNP',actual_remittance=True,no_dispute=True,settled=True)
+  action('record_payout',400,auth=server.OWNER,reference='fictional-payout',amount=10000,brand='QNP',actual_remittance=True,no_dispute=True,settled=True)
   s=self.req('/api/staff',token=server.ADMIN);self.assertEqual(s['jobs'][0]['status'],'reconciled');self.assertNotIn('token_hash',s['providers'][0]);self.assertEqual(s['jobs'][0]['payment']-s['jobs'][0]['cost']-s['jobs'][0]['fees'],14000)
  def test_service_gates(self):
   base=dict(brand='BMS',service='Office rental',state='TN',zip='37201',consent=True,company='Fictional',email='f@example.invalid')
@@ -48,4 +54,14 @@ class Flow(unittest.TestCase):
   base['service']='Pre-settlement funding';self.req('/api/apply',base,expected=400)
   base['service']='Real estate';self.req('/api/apply',base,expected=400)
   base['service']='Business consulting';base['consent']=False;self.req('/api/apply',base,expected=400)
+ def test_pilot_mode_isolation(self):
+  server.MODE='pilot'
+  with self.assertRaises(server.Problem): server.init()
+  server.MODE='sandbox'
+ def test_closed_pilot_intake(self):
+  server.MODE='pilot'
+  base=dict(brand='BMS',service='Bookkeeping',state='IL',zip='60601',company='Fictional',email='f@example.invalid',consent=True)
+  self.req('/api/apply',base,expected=400)
+  self.req('/api/apply',base,server.ADMIN)
+  server.MODE='sandbox'
 if __name__=='__main__':unittest.main()
