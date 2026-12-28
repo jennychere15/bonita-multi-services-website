@@ -48,6 +48,12 @@ class Flow(unittest.TestCase):
   action('record_payout',auth=server.OWNER,reference='fictional-payout',amount=10000,brand='QNP',actual_remittance=True,no_dispute=True,settled=True)
   action('record_payout',400,auth=server.OWNER,reference='fictional-payout',amount=10000,brand='QNP',actual_remittance=True,no_dispute=True,settled=True)
   s=self.req('/api/staff',token=server.ADMIN);self.assertEqual(s['jobs'][0]['status'],'reconciled');self.assertNotIn('token_hash',s['providers'][0]);self.assertEqual(s['jobs'][0]['payment']-s['jobs'][0]['cost']-s['jobs'][0]['fees'],14000)
+ def test_branded_assets(self):
+  for name in ('bms-logo','qnp-logo'):
+   with urllib.request.urlopen(self.base+'/'+name+'.jpg') as r:
+    self.assertEqual(r.headers.get_content_type(),'image/jpeg');self.assertTrue(r.read().startswith(b'\xff\xd8'))
+  with urllib.request.urlopen(self.base+'/') as r:
+   page=r.read().decode();self.assertIn('Provider intake',page);self.assertIn('bms-logo.jpg',page);self.assertIn('qnp-logo.jpg',page)
  def test_service_gates(self):
   base=dict(brand='BMS',service='Office rental',state='TN',zip='37201',consent=True,company='Fictional',email='f@example.invalid')
   self.req('/api/apply',base,expected=400)
