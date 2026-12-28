@@ -1,0 +1,51 @@
+import unittest,tempfile,os,sys,threading,json,urllib.request,urllib.error
+from pathlib import Path
+import server
+from datetime import date,timedelta
+class Flow(unittest.TestCase):
+ def setUp(self):
+  self.tmp=tempfile.TemporaryDirectory();server.DB=str(Path(self.tmp.name)/'test.sqlite3');server.ADMIN='test-only-'+('x'*32);server.init()
+  self.http=server.ThreadingHTTPServer(('127.0.0.1',0),server.Handler);self.thread=threading.Thread(target=self.http.serve_forever,daemon=True);self.thread.start();self.base='http://127.0.0.1:'+str(self.http.server_port)
+ def tearDown(self):self.http.shutdown();self.http.server_close();self.tmp.cleanup()
+ def req(self,path,data=None,token=None,expected=200):
+  h={'Content-Type':'application/json'}
+  if token:h['Authorization']='Bearer '+token
+  r=urllib.request.Request(self.base+path,headers=h,data=json.dumps(data).encode() if data is not None else None)
+  try:
+   with urllib.request.urlopen(r) as x:code=x.status;body=json.load(x)
+  except urllib.error.HTTPError as e:code=e.code;body=json.load(e)
+  self.assertEqual(code,expected,body);return body
+ def test_end_to_end(self):
+  base=dict(brand='QNP',service='Mobile notary',state='TN',zip='37201',consent=True)
+  p=self.req('/api/apply',dict(base,company='Fictional Provider',email='provider@example.invalid'))['id']
+  self.assertNotIn('id',self.req('/api/apply',dict(base,company='Fictional Provider',email='provider@example.invalid')))
+  j=self.req('/api/request',dict(base,contact='Fictional Customer',email='customer@example.invalid',requested='2030-01-03 ET',scope='Fictional appointment'))['id']
+  self.req('/api/staff',expected=403)
+  self.req('/api/provider/approve',dict(id=p),server.ADMIN,400)
+  approve=dict(id=p,credentials=True,agreement=True,insurance=True,payout_ready=True,owner_approved=True,expiry=(date.today()+timedelta(days=365)).isoformat(),reference='fictional-review',rate=10000)
+  t=self.req('/api/provider/approve',approve,server.ADMIN)['provider_token']
+  def action(a,expected=200,**v):return self.req('/api/job',dict(id=j,action=a,**v),server.ADMIN,expected)
+  action('offer',400,provider_id=p)
+  action('quote',400,quote=8000,cost=10000,fees=1000,customer_agreed=True,lawful_scope=True)
+  action('quote',quote=25000,cost=10000,fees=1000,customer_agreed=True,lawful_scope=True)
+  action('verify_payment',400,reference='fictional-payment',amount=25000,brand='BMS',settled=True)
+  action('verify_payment',reference='fictional-payment',amount=25000,brand='QNP',settled=True)
+  action('offer',provider_id=p)
+  offer=self.req('/api/provider',token=t)['offers'][0];self.assertNotIn('email',offer);self.assertNotIn('contact',offer)
+  self.req('/api/provider/respond',dict(id=j,action='decline'),t)
+  action('start',400);action('offer',provider_id=p)
+  self.req('/api/provider/respond',dict(id=j,action='accept'),t);action('start')
+  action('approve_payout',400,reference='fictional-owner',owner_approved=True,no_dispute=True)
+  action('complete',reference='fictional-qa',verified=True)
+  action('approve_payout',reference='fictional-owner',owner_approved=True,no_dispute=True)
+  action('record_payout',400,reference='fictional-payout',amount=9999,brand='QNP',actual_remittance=True)
+  action('record_payout',reference='fictional-payout',amount=10000,brand='QNP',actual_remittance=True)
+  action('record_payout',400,reference='fictional-payout',amount=10000,brand='QNP',actual_remittance=True)
+  s=self.req('/api/staff',token=server.ADMIN);self.assertEqual(s['jobs'][0]['status'],'reconciled');self.assertNotIn('token_hash',s['providers'][0]);self.assertEqual(s['jobs'][0]['payment']-s['jobs'][0]['cost']-s['jobs'][0]['fees'],14000)
+ def test_service_gates(self):
+  base=dict(brand='BMS',service='Office rental',state='TN',zip='37201',consent=True,company='Fictional',email='f@example.invalid')
+  self.req('/api/apply',base,expected=400)
+  base['service']='Pre-settlement funding';self.req('/api/apply',base,expected=400)
+  base['service']='Real estate';self.req('/api/apply',base,expected=400)
+  base['service']='Business consulting';base['consent']=False;self.req('/api/apply',base,expected=400)
+if __name__=='__main__':unittest.main()
