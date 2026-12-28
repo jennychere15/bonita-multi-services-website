@@ -1,0 +1,35 @@
+# Dedicated BMS/QNP closed pilot. Never adopt existing payment services.
+services:
+  - type: web
+    name: bms-qnp-operations-portal
+    runtime: python
+    plan: starter
+    region: virginia
+    branch: nationwide-operations-2026-12-28
+    rootDir: ops-portal
+    buildCommand: python -m unittest -v test_portal
+    startCommand: python server.py
+    healthCheckPath: /health
+    numInstances: 1
+    autoDeployTrigger: 'off'
+    disk:
+      name: closed-pilot-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: OPS_MODE
+        value: pilot
+      - key: OPS_PILOT_APPROVED
+        value: 'yes'
+      - key: OPS_EXTERNAL_TLS
+        value: 'yes'
+      - key: OPS_DB
+        value: /var/data/closed-pilot.sqlite3
+      - key: OPS_ADMIN_TOKEN
+        generateValue: true
+      - key: OPS_OWNER_TOKEN
+        generateValue: true
+      - key: OPS_BMS_STRIPE_ACCOUNT
+        sync: false
+      - key: OPS_QNP_STRIPE_ACCOUNT
+        sync: false
