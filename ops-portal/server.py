@@ -1,5 +1,5 @@
 """BMS/QNP closed-pilot operations portal. Evidence ledger only; no payment writes."""
-import os, json, sqlite3, secrets, hashlib, hmac, re, time
+import os, json, sqlite3, secrets, hashlib, hmac, re, time, base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from datetime import date
@@ -150,11 +150,14 @@ class Handler(BaseHTTPRequestHandler):
   return p['id'] if p else 'public'
  def send(self,status,body,ctype='application/json'):
   if isinstance(body,dict):body=json.dumps(body)
-  body=body.encode();self.send_response(status);self.send_header('Content-Type',ctype+'; charset=utf-8');self.send_header('Content-Length',str(len(body)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");self.end_headers();self.wfile.write(body)
+  if isinstance(body,str):body=body.encode()
+  self.send_response(status);self.send_header('Content-Type',ctype if ctype.startswith('image/') else ctype+'; charset=utf-8');self.send_header('Content-Length',str(len(body)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");self.end_headers();self.wfile.write(body)
  def do_GET(self):
   path=urlparse(self.path).path
   if path in ('/','/app.js','/style.css'):
    f={'/':'index.html','/app.js':'app.js','/style.css':'style.css'}[path];return self.send(200,(BASE/f).read_text(),{'/':'text/html','/app.js':'text/javascript','/style.css':'text/css'}[path])
+  if path in ('/bms-logo.jpg','/qnp-logo.jpg'):
+   return self.send(200,base64.b64decode((BASE/(path[1:-4]+'.b64')).read_text()),'image/jpeg')
   if path=='/health':return self.send(200,{'status':'ok','mode':MODE})
   if path=='/api/options':return self.send(200,{'services':SERVICES,'states':sorted(STATES),'mode':MODE})
   with db() as c:
