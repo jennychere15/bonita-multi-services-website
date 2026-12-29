@@ -129,7 +129,7 @@ def sync(c,entity,call=api):
   if not opp_id:raise Review('Opportunity create outcome lacks ID')
  c.execute('UPDATE close_links SET opportunity_id=? WHERE entity=?',(opp_id,entity));c.commit()
  return opp_id
-HANDBOOK="""Provider welcome guide | BMS & QNP
+HANDBOOK="""Provider welcome guide
 Our mission: dependable, responsive coordination with integrity, confidentiality, local expertise and accountability.
 Accept only assignments you are qualified and available to perform. First eligible acceptance wins; standby is not an assignment. Do not travel or contact customers until confirmed.
 Confirm scope, arrival time, authorized deliverables and compensation. Perform only authorized services within your professional qualifications and jurisdiction. Protect customer information and use secure delivery. Report completion and problems immediately.
@@ -137,6 +137,10 @@ Notify dispatch immediately if unable to fulfill. Do not transfer jobs yourself 
 Payment follows applicable agreements, verified completion and owner review. No minimum workload or earnings are guaranteed. Providers may decline work and are not exclusive. This guide is not a contract or legal classification determination.
 Report credential expiry and business changes immediately. Never send personal identity documents, bank details, passwords or tax forms by ordinary email. Use approved secure channels.
 """
+def handbook(brand):
+ supplement={'BMS':'Perform only agreed business or field services. Avoid unlicensed professional advice, preserve confidential client material, and confirm the written scope and proof of delivery.',
+ 'QNP':'Perform notarial acts only under an active commission and applicable state law. Confirm identity and signer willingness independently; do not give legal advice or promise acceptance of an apostille. Use approved secure document handling.'}
+ return BRANDS[brand]+' | '+HANDBOOK+'\nService-specific expectations: '+supplement[brand]
 def notification(c,e,call=api):
  p=c.execute('SELECT * FROM providers WHERE id=?',(e['recipient'],)).fetchone()
  if not p:raise Review('Provider missing')
@@ -149,7 +153,7 @@ def notification(c,e,call=api):
  elif kind=='welcome':
   if p['status']!='active' or p['expiry']<date.today().isoformat():return 'obsolete'
   subject='Welcome to our qualified service network'
-  body='Welcome. Your approved service is '+p['service']+' in '+p['state']+' '+p['zip']+'. Sign in using the separate securely delivered access code: '+URL+'/provider\n\n'+HANDBOOK
+  body='Welcome. Your approved service is '+p['service']+' in '+p['state']+' '+p['zip']+'. Sign in using the separate securely delivered access code: '+URL+'/'+p['brand'].lower()+'/provider\n\n'+handbook(p['brand'])
  else:
   j=c.execute('SELECT * FROM jobs WHERE id=?',(e['job'],)).fetchone()
   if not j or j['status'] not in ('offered','assigned'):return 'obsolete'
@@ -159,7 +163,7 @@ def notification(c,e,call=api):
   if kind=='winner' and j['provider_id']!=p['id']:return 'obsolete'
   if kind=='backup' and (not o or o['status']!='backup'):return 'obsolete'
   subject={'offer':'Service opportunity','winner':'Assignment confirmed','backup':'Standby recorded'}[kind]+' | '+j['id']
-  body=({'offer':'Review and respond promptly. First eligible acceptance wins.','winner':'You are the confirmed provider. Contact dispatch securely for the detailed scope; do not travel until instructions are confirmed.','backup':'You are on standby only; do not travel or contact the customer.'}[kind])+f"\nService: {j['service']}\nArea: {j['state']} {j['zip']}\nRequested: {j['requested']}\nScope: {j['dispatch_scope'] or j['service']}\nAgreed compensation: ${j['cost']/100:.2f}\nWorkspace: {URL}/provider"
+  body=({'offer':'Review and respond promptly. First eligible acceptance wins.','winner':'You are the confirmed provider. Contact dispatch securely for the detailed scope; do not travel until instructions are confirmed.','backup':'You are on standby only; do not travel or contact the customer.'}[kind])+f"\nService: {j['service']}\nArea: {j['state']} {j['zip']}\nRequested: {j['requested']}\nScope: {j['dispatch_scope'] or j['service']}\nAgreed compensation: ${j['cost']/100:.2f}\nWorkspace: {URL}/{p['brand'].lower()}/provider"
  # No customer name, contact, original free-text scope, credentials, or login token in emails.
  link=c.execute('SELECT lead_id FROM close_links WHERE entity=?',(p['id'],)).fetchone()
  if not link or not c.execute('SELECT opportunity_id FROM close_links WHERE entity=? AND opportunity_id IS NOT NULL',(p['id'],)).fetchone():raise Retry('Waiting for complete provider CRM sync')
@@ -218,5 +222,7 @@ def worker(connect,mode):
     preflight();AUTH_STATUS='verified';checked=time.time()
    if not process_one(connect,mode):time.sleep(3)
   except Exception:AUTH_STATUS='authorization_or_connection_review';checked=0;time.sleep(30)
-def summary(c):
- return {'configured':config(),'authorization':AUTH_STATUS,'counts':{r[0]:r[1] for r in c.execute('SELECT state,COUNT(*) FROM integration_events GROUP BY state')},'recent':[dict(r) for r in c.execute('SELECT id,kind,entity,state,attempts,reason,remote_id FROM integration_events ORDER BY id DESC LIMIT 100')]}
+def summary(c,brand=None):
+ where=' WHERE (? IS NULL OR entity IN (SELECT id FROM providers WHERE brand=? UNION SELECT id FROM jobs WHERE brand=?))'
+ args=(brand,brand,brand)
+ return {'configured':config(),'authorization':AUTH_STATUS,'counts':{r[0]:r[1] for r in c.execute('SELECT state,COUNT(*) FROM integration_events'+where+' GROUP BY state',args)},'recent':[dict(r) for r in c.execute('SELECT id,kind,entity,state,attempts,reason,remote_id FROM integration_events'+where+' ORDER BY id DESC LIMIT 100',args)]}
