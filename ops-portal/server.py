@@ -122,8 +122,8 @@ def scoped_actor(c,actor,brand):
  return actor
 def guard_brand(c,brand,path,d,actor):
  if not brand:return
- if actor=='public' and path not in ('/api/public-apply','/api/apply','/api/request'):raise Problem('Access denied')
- if path in ('/api/apply','/api/public-apply','/api/request'):
+ if actor=='public' and path not in ('/api/public-apply','/api/apply','/api/request','/api/public-request'):raise Problem('Access denied')
+ if path in ('/api/apply','/api/public-apply','/api/request','/api/public-request'):
   require(d.get('brand')==brand,'This portal accepts only its own company records')
  elif path=='/api/job' or path=='/api/provider/respond':
   require(read(c,'jobs',clean(d,'id'))['brand']==brand,'Job belongs to another company')
@@ -133,14 +133,15 @@ def brand_page(path,brand):
  name=integrations.BRANDS[brand]; slug=brand.lower(); home='https://'+('bonitamultiservices.com' if brand=='BMS' else 'quicknotarypublic.com')
  desc='Business, administrative and professional support' if brand=='BMS' else 'Notary, apostille and document services'
  if path=='/':
-  return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{name} | Service network</title><link rel="stylesheet" href="/style.css"></head><body class="welcome {slug}"><header class="welcome-header"><div class="welcome-bar"><a class="single-logo" href="{home}/"><img src="/{slug}-logo.jpg" alt="{name}"></a><a class="sign-link" href="/{slug}/workspace">Staff sign in →</a></div></header><main class="welcome-main"><section class="welcome-hero"><div class="hero-copy"><h1>{desc}</h1><p>Request assistance or join our nationwide independent provider network. Service availability and qualifications are confirmed before booking.</p><a class="welcome-button hero-action" href="{home}/contact.html">Request a service →</a></div></section><section class="route-card single-card"><h2>Join our provider network</h2><p>Tell us about your qualifications, business and service area.</p><a class="welcome-button" href="/{slug}/enroll">Start application →</a><a class="text-link" href="/{slug}/provider">Already approved? Provider sign in →</a></section></main><footer><strong>{name}</strong><span><a href="{home}/contact.html">Contact us</a></span></footer></body></html>"""
+  return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{name} | Service network</title><link rel="stylesheet" href="/style.css"></head><body class="welcome {slug}"><header class="welcome-header"><div class="welcome-bar"><a class="single-logo" href="{home}/"><img src="/{slug}-logo.jpg" alt="{name}"></a><a class="sign-link" href="/{slug}/workspace">Staff sign in →</a></div></header><main class="welcome-main"><section class="welcome-hero"><div class="hero-copy"><h1>{desc}</h1><p>Request assistance or join our nationwide independent provider network. Service availability and qualifications are confirmed before booking.</p><a class="welcome-button hero-action" href="/{slug}/request">Request a service →</a></div></section><section class="route-card single-card"><h2>Join our provider network</h2><p>Tell us about your qualifications, business and service area.</p><a class="welcome-button" href="/{slug}/enroll">Start application →</a><a class="text-link" href="/{slug}/provider">Already approved? Provider sign in →</a></section></main><footer><strong>{name}</strong><span><a href="{home}/contact.html">Contact us</a></span></footer></body></html>"""
  html=(BASE/'index.html').read_text()
  other='qnp' if slug=='bms' else 'bms'
  html=re.sub(r'<div class="logo"><img src="/'+other+r'-logo.jpg"[^>]*></div>','',html)
  html=html.replace('BMS &amp; QNP | Operations center',name+' | Operations center').replace('Bonita Multi-Services · Quick Notary Public',name).replace('BMS &amp; QNP',name).replace('Bonita Multi-Services LLC</strong> · <strong>Quick Notary Public LLC',name).replace('for BMS and QNP','for '+name).replace('href="/"','href="/'+slug+'/"').replace('class="private-area"','class="private-area '+slug+'"')
  # The legacy fallback links are hidden in branded pages rather than advertising the other company.
  html=re.sub(r'<a href="https://'+('quicknotarypublic.com' if brand=='BMS' else 'bonitamultiservices.com')+r'/[^"]*">[^<]*</a>','',html)
- if brand=='QNP':html=html.replace('https://bonitamultiservices.com/privacy.html','https://quicknotarypublic.com/contact.html').replace('Privacy information','Contact us about privacy')
+ if brand=='QNP':html=html.replace('eligibility before assignments. .','eligibility before assignments. <a href="https://quicknotarypublic.com/contact.html">Contact us about privacy</a>.')
+ if path=='/request':html=html.replace('Consent to contact the customer has been obtained. No confidential documents or financial data.','I authorize this company to contact me about my request. I will not submit confidential documents or financial data.')
  return html
 def public_provider(p):
  result={k:v for k,v in p.items() if k not in ('token_hash','token_expires')}
@@ -195,12 +196,18 @@ def route(c,path,d,actor):
   old=c.execute('SELECT id FROM providers WHERE brand=? AND email=? AND service=? AND state=? AND zip=?',(b,email,s,st,z)).fetchone()
   if old:return {'message':'Application already on file; no duplicate created.'}
   id=uid('PR');c.execute('INSERT INTO providers(id,brand,company,email,service,state,zip) VALUES(?,?,?,?,?,?,?)',(id,b,company,email,s,st,z));applicant_details(c,id,d);audit(c,id,'applied',actor);return {'id':id,'message':'Application received; approval is not guaranteed.'}
- if path=='/api/request':
+ if path in ('/api/request','/api/public-request'):
+  if path=='/api/public-request':
+   require(actor=='public','Use staff intake when signed in')
+   require(set(d)<=set('brand service state zip consent contact email requested scope website_extra'.split()),'Only non-sensitive inquiry details accepted')
+   require(not d.get('website_extra'),'Invalid inquiry')
+   require(c.execute("SELECT COUNT(*) FROM audit WHERE action='public_request_attempt' AND at>=datetime('now','-1 day')").fetchone()[0]<200,'Inquiry limit reached; contact the company directly')
+   audit(c,uid('IN'),'public_request_attempt','public')
   b,s,st,z=coverage(d);require(d.get('consent') is True,'Consent required')
   contact=clean(d,'contact');email=valid_email(d);requested=clean(d,'requested',80);scope=clean(d,'scope',300)
   old=c.execute("SELECT id FROM jobs WHERE brand=? AND email=? AND service=? AND state=? AND zip=? AND requested=? AND scope=? AND status NOT IN ('cancelled','reconciled')",(b,email,s,st,z,requested,scope)).fetchone()
   if old:return {'message':'Matching open request already exists.'}
-  id=uid(b);c.execute('INSERT INTO jobs(id,brand,service,state,zip,contact,email,requested,scope) VALUES(?,?,?,?,?,?,?,?,?)',(id,b,s,st,z,contact,email,requested,scope));audit(c,id,'request',actor);return {'id':id,'message':'Request received; no appointment or fee is confirmed.'}
+  id=uid(b);c.execute('INSERT INTO jobs(id,brand,service,state,zip,contact,email,requested,scope) VALUES(?,?,?,?,?,?,?,?,?)',(id,b,s,st,z,contact,email,requested,scope));audit(c,id,'request',actor);return {'message':'Request received; no appointment or fee is confirmed.'} if path=='/api/public-request' else {'id':id,'message':'Request received; no appointment or fee is confirmed.'}
  if path=='/api/provider/handbook':
   require(actor.startswith('PR-'),'Provider access required');require(d.get('acknowledged') is True,'Acknowledgment required')
   c.execute('UPDATE providers SET handbook_ack=CURRENT_TIMESTAMP WHERE id=?',(actor,));audit(c,actor,'handbook_acknowledged',actor);return {'acknowledged':True}
@@ -323,7 +330,7 @@ class Handler(BaseHTTPRequestHandler):
   self.send_response(status);self.send_header('Content-Type',ctype if ctype.startswith('image/') else ctype+'; charset=utf-8');self.send_header('Content-Length',str(len(body)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");self.end_headers();self.wfile.write(body)
  def do_GET(self):
   brand,path=scoped_path(urlparse(self.path).path)
-  if brand and path in ('/','/workspace','/provider','/enroll'):return self.send(200,brand_page(path,brand),'text/html')
+  if brand and path in ('/','/workspace','/provider','/enroll','/request'):return self.send(200,brand_page(path,brand),'text/html')
   if path in ('/','/workspace','/provider','/enroll','/app.js','/style.css'):
    f={'/':'welcome.html','/workspace':'index.html','/provider':'index.html','/enroll':'index.html','/app.js':'app.js','/style.css':'style.css'}[path];return self.send(200,(BASE/f).read_text(),{'/app.js':'text/javascript','/style.css':'text/css'}.get(path,'text/html'))
   if path in ('/bms-logo.jpg','/qnp-logo.jpg'):
