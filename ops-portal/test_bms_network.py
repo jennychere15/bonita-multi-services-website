@@ -33,15 +33,52 @@ class BMS(Flow):
  def test_bms_public_gate_and_contact_validation(self):
   server.MODE='pilot'
   try:
-   with patch.dict(os.environ,{'OPS_BMS_PUBLIC_INTAKE':'no'}):
+   with patch.dict(os.environ,{'OPS_BMS_PUBLIC_INTAKE':'no','OPS_BMS_PUBLIC_ENROLLMENT':'no'}):
     self.req('/bms/api/public-apply',self.baseapp,expected=400);self.req('/bms/api/public-request',self.basereq,expected=400)
-   with patch.dict(os.environ,{'OPS_BMS_PUBLIC_INTAKE':'yes'}):
+   with patch.dict(os.environ,{'OPS_BMS_PUBLIC_INTAKE':'no','OPS_BMS_PUBLIC_ENROLLMENT':'yes'}):
+    self.req('/bms/api/public-request',self.basereq,expected=400)
     self.req('/bms/api/public-apply',dict(self.baseapp,contact_name=''),expected=400)
     self.req('/bms/api/public-apply',dict(self.baseapp,ssn='not allowed'),expected=400)
-    self.req('/bms/api/public-apply',self.baseapp)
+    with ThreadPoolExecutor(max_workers=6) as ex:list(ex.map(lambda _:self.req('/bms/api/public-apply',self.baseapp),range(6)))
     self.req('/bms/api/public-apply',dict(self.baseapp,email='PROVIDER@example.invalid'))
+    self.assertEqual(len(self.roster()['providers']),0)
+    self.assertEqual(self.roster()['integrations']['counts'],{})
+    self.assertNotIn('enrollment_review',self.roster())
+    self.assertNotIn('enrollment_review',self.req('/qnp/api/staff',token=server.OWNER))
+    self.assertNotIn('enrollment_review',self.req('/api/staff',token=server.OWNER))
+    self.req('/bms/api/staff',expected=403)
+    owner=self.req('/bms/api/staff',token=server.OWNER)
+    self.assertEqual(len(owner['enrollment_review']),1)
+    ref=owner['enrollment_review'][0]['id']
+    with server.db() as c:
+     integrations.init(c)
+     self.assertEqual(c.execute('SELECT COUNT(*) FROM integration_events').fetchone()[0],0)
+     self.assertEqual(c.execute('SELECT COUNT(*) FROM financial_events').fetchone()[0],0)
+    review=dict(id=ref,action='accept',reference='fictional verification',verified=True)
+    self.req('/bms/api/enrollment/review',review,expected=400)
+    self.req('/bms/api/enrollment/review',review,server.ADMIN,400)
+    self.req('/qnp/api/enrollment/review',review,server.OWNER,400)
+    self.req('/api/enrollment/review',review,server.OWNER,400)
+    self.req('/bms/api/enrollment/review',dict(review,verified=False),server.OWNER,400)
+    p=self.req('/bms/api/enrollment/review',review,server.OWNER)['id']
+    self.req('/bms/api/enrollment/review',review,server.OWNER,400)
+    self.assertEqual(self.roster()['providers'][0]['id'],p)
+    self.assertEqual(self.roster()['providers'][0]['status'],'applied')
+    self.assertEqual(self.roster()['integrations']['counts'],{'queued':2})
+    self.assertEqual(self.req('/bms/api/staff',token=server.OWNER)['enrollment_review'],[])
+    self.req('/bms/api/public-apply',self.baseapp)
+    self.assertEqual(self.req('/bms/api/staff',token=server.OWNER)['enrollment_review'],[])
     self.req('/bms/api/public-apply',dict(self.baseapp,email='other@example.invalid'))
+    other=self.req('/bms/api/staff',token=server.OWNER)['enrollment_review'][0]['id']
+    self.req('/bms/api/enrollment/review',dict(review,id=other),server.OWNER,400)
+    self.req('/bms/api/enrollment/review',dict(id=other,action='discard'),server.OWNER)
     self.assertEqual(len(self.roster()['providers']),1)
+    self.assertEqual(self.roster()['integrations']['counts'],{'queued':2})
+    self.req('/bms/api/public-apply',dict(self.baseapp,email='stale@example.invalid'))
+    with server.db() as c:
+     c.execute("UPDATE bms_enrollment_review SET created_at=datetime('now','-31 days')")
+     bms_network.sweep(c,int(time.time()),server.audit)
+    self.assertEqual(self.req('/bms/api/staff',token=server.OWNER)['enrollment_review'],[])
   finally:server.MODE='sandbox'
  def test_bms_customer_idempotency(self):
   with ThreadPoolExecutor(max_workers=6) as ex:list(ex.map(lambda _:self.req('/bms/api/public-request',self.basereq),range(6)))
