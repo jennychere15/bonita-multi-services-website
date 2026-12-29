@@ -39,11 +39,13 @@ def init():
  CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,brand TEXT,service TEXT,state TEXT,zip TEXT,contact TEXT,email TEXT,requested TEXT,scope TEXT,status TEXT DEFAULT 'request',provider_id TEXT REFERENCES providers(id),quote INTEGER,cost INTEGER,fees INTEGER,payment_ref TEXT,payment INTEGER,qa_ref TEXT,payout_ref TEXT,approval_ref TEXT);
  CREATE UNIQUE INDEX IF NOT EXISTS payment_unique ON jobs(brand,payment_ref) WHERE payment_ref IS NOT NULL;
  CREATE UNIQUE INDEX IF NOT EXISTS payout_unique ON jobs(brand,payout_ref) WHERE payout_ref IS NOT NULL;
+ CREATE TABLE IF NOT EXISTS job_offers(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL REFERENCES jobs(id),provider_id TEXT NOT NULL REFERENCES providers(id),status TEXT NOT NULL DEFAULT 'pending',responded_at TEXT,UNIQUE(job_id,provider_id));
+ CREATE UNIQUE INDEX IF NOT EXISTS one_offer_winner ON job_offers(job_id) WHERE status='winner';
  CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,at TEXT DEFAULT CURRENT_TIMESTAMP,entity TEXT,action TEXT,actor TEXT);
  CREATE TABLE IF NOT EXISTS environment_binding(id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL, bms TEXT NOT NULL,qnp TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS financial_events(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL REFERENCES jobs(id),kind TEXT NOT NULL,brand TEXT NOT NULL,reference TEXT NOT NULL,amount INTEGER NOT NULL,actor TEXT NOT NULL,at TEXT DEFAULT CURRENT_TIMESTAMP,UNIQUE(kind,brand,reference));
  """)
-  for table, cols in {'providers':{'token_expires':'INTEGER'},'jobs':{'merchant_account':'TEXT','hold_reason':'TEXT','prior_status':'TEXT','payment_verified_at':'TEXT','final_check_ref':'TEXT'}}.items():
+  for table, cols in {'providers':{'token_expires':'INTEGER','available':'INTEGER NOT NULL DEFAULT 1'},'jobs':{'merchant_account':'TEXT','hold_reason':'TEXT','prior_status':'TEXT','payment_verified_at':'TEXT','final_check_ref':'TEXT'}}.items():
    existing={r['name'] for r in c.execute('PRAGMA table_info('+table+')')}
    for k,v in cols.items():
     if k not in existing:c.execute('ALTER TABLE '+table+' ADD COLUMN '+k+' '+v)
@@ -116,10 +118,23 @@ def coverage(d):
  brand=enum(d,'brand',SERVICES); service=enum(d,'service',SERVICES[brand]);state=enum(d,'state',STATES);z=clean(d,'zip',5);require(re.fullmatch(r'\d{5}',z),'ZIP must be five digits')
  require(service!='Office rental' or (state=='FL' and z=='34135'),'Office rental is local only')
  return brand,service,state,z
+def eligible(p,j):
+ return p['status']=='active' and p['available']==1 and p['expiry']>=date.today().isoformat() and all(p[k]==j[k] for k in ('brand','service','state','zip')) and p['rate']==j['cost']
 def route(c,path,d,actor):
  if MODE=='pilot' and path in ('/api/apply','/api/request'):
   require(actor in ('staff','owner'),'Closed pilot: staff-assisted intake only')
 
+ if path=='/api/public-apply':
+  require(actor=='public','Use staff intake when signed in')
+  require(not d.get('website_extra'),'Invalid application')
+  require(set(d)<=set('brand service state zip consent company email website_extra'.split()),'Only basic business contact and coverage details accepted')
+  require(c.execute("SELECT COUNT(*) FROM audit WHERE action='public_application_attempt' AND at>=datetime('now','-1 day')").fetchone()[0]<200,'Application limit reached; please contact the company directly')
+  b,s,st,z=coverage(d);require(s!='Office rental','Office rental is not a nationwide provider category')
+  require(d.get('consent') is True,'Consent required');email=valid_email(d);company=clean(d,'company')
+  id=uid('PR');audit(c,id,'public_application_attempt','public')
+  result=c.execute('INSERT OR IGNORE INTO providers(id,brand,company,email,service,state,zip) VALUES(?,?,?,?,?,?,?)',(id,b,company,email,s,st,z))
+  if result.rowcount:audit(c,id,'applied_unverified','public')
+  return {'message':'Application received for review. We will contact you if additional verification is needed. No assignment or approval is guaranteed.'}
  if path=='/api/apply':
   b,s,st,z=coverage(d);require(d.get('consent') is True,'Consent required');email=valid_email(d);company=clean(d,'company')
   old=c.execute('SELECT id FROM providers WHERE brand=? AND email=? AND service=? AND state=? AND zip=?',(b,email,s,st,z)).fetchone()
@@ -131,8 +146,22 @@ def route(c,path,d,actor):
   old=c.execute("SELECT id FROM jobs WHERE brand=? AND email=? AND service=? AND state=? AND zip=? AND requested=? AND scope=? AND status NOT IN ('cancelled','reconciled')",(b,email,s,st,z,requested,scope)).fetchone()
   if old:return {'message':'Matching open request already exists.'}
   id=uid(b);c.execute('INSERT INTO jobs(id,brand,service,state,zip,contact,email,requested,scope) VALUES(?,?,?,?,?,?,?,?,?)',(id,b,s,st,z,contact,email,requested,scope));audit(c,id,'request',actor);return {'id':id,'message':'Request received; no appointment or fee is confirmed.'}
+ if path=='/api/provider/availability':
+  require(actor.startswith('PR-'),'Provider access required');require(type(d.get('available')) is bool,'Availability required')
+  c.execute('UPDATE providers SET available=? WHERE id=?',(int(d['available']),actor));audit(c,actor,'availability_updated',actor);return {'available':d['available']}
  if path=='/api/provider/respond':
-  require(actor.startswith('PR-'),'Provider access required');j=read(c,'jobs',clean(d,'id'));require(j['provider_id']==actor and j['status']=='offered','Offer not available')
+  require(actor.startswith('PR-'),'Provider access required');j=read(c,'jobs',clean(d,'id'))
+  offer=c.execute('SELECT * FROM job_offers WHERE job_id=? AND provider_id=?',(j['id'],actor)).fetchone()
+  if offer:
+   require(j['status'] in ('offered','assigned') and offer['status']=='pending','Offer not available')
+   p=read(c,'providers',actor);require(eligible(p,j),'Provider not eligible')
+   action=enum(d,'action',['accept','decline'])
+   status='declined' if action=='decline' else ('winner' if j['status']=='offered' else 'backup')
+   c.execute("UPDATE job_offers SET status=?,responded_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",(status,offer['id']))
+   if status=='winner':c.execute("UPDATE jobs SET provider_id=?,status='assigned' WHERE id=?",(actor,j['id']))
+   if status=='declined' and j['status']=='offered' and not c.execute("SELECT 1 FROM job_offers WHERE job_id=? AND status='pending'",(j['id'],)).fetchone():c.execute("UPDATE jobs SET status='paid' WHERE id=?",(j['id'],))
+   audit(c,j['id'],'broadcast_'+status,actor);return {'status':status}
+  require(j['provider_id']==actor and j['status']=='offered','Offer not available')
   p=read(c,'providers',actor);require(p['status']=='active' and p['expiry']>=date.today().isoformat(),'Provider not eligible')
   action=enum(d,'action',['accept','decline']);status='assigned' if action=='accept' else 'paid'
   c.execute('UPDATE jobs SET status=?,provider_id=? WHERE id=?',(status,actor if action=='accept' else None,j['id']));audit(c,j['id'],action,actor);return {'status':status}
@@ -148,7 +177,7 @@ def route(c,path,d,actor):
  if path=='/api/provider/suspend':
   p=read(c,'providers',clean(d,'id'));require(p['status']=='active','Not active');c.execute("UPDATE providers SET status='suspended',token_hash=NULL WHERE id=?",(p['id'],));audit(c,p['id'],'suspended',actor);return {'status':'suspended'}
  if path=='/api/job':
-  j=read(c,'jobs',clean(d,'id'));action=enum(d,'action',['quote','verify_payment','offer','start','complete','approve_payout','record_payout','cancel','hold','release_hold'])
+  j=read(c,'jobs',clean(d,'id'));action=enum(d,'action',['quote','verify_payment','offer','broadcast','reassign','start','complete','approve_payout','record_payout','cancel','hold','release_hold'])
   st=j['status'];id=j['id']
   if action in ('approve_payout','record_payout','release_hold'):require(actor=='owner','Owner access required')
   if action=='hold':
@@ -172,12 +201,29 @@ def route(c,path,d,actor):
    if MODE=='pilot':require(re.fullmatch(r'pi_[A-Za-z0-9]+',ref),'Enter the actual Stripe PaymentIntent reference')
    financial(c,j,'payment_verified',ref,p,actor)
    c.execute("UPDATE jobs SET payment_ref=?,payment=?,merchant_account=?,payment_verified_at=CURRENT_TIMESTAMP,status='paid' WHERE id=?",(ref,p,account,id))
+  elif action=='broadcast':
+   require(st=='paid','Payment must be verified')
+   ps=[dict(p) for p in c.execute("SELECT * FROM providers WHERE brand=? AND service=? AND state=? AND zip=? AND status='active' AND available=1 AND rate=?",(j['brand'],j['service'],j['state'],j['zip'],j['cost']))]
+   ps=[p for p in ps if eligible(p,j)];require(ps,'No eligible providers match this territory and agreed rate')
+   c.execute("DELETE FROM job_offers WHERE job_id=?",(id,))
+   c.executemany("INSERT INTO job_offers(job_id,provider_id) VALUES(?,?)",[(id,p['id']) for p in ps])
+   c.execute("UPDATE jobs SET provider_id=NULL,status='offered' WHERE id=?",(id,));audit(c,id,'broadcast',actor);return {'status':'offered','offer_count':len(ps)}
+  elif action=='reassign':
+   require(st=='assigned','Only an unstarted confirmed job can be reassigned')
+   require(d.get('settled') is True and d.get('no_dispute') is True and d.get('backup_confirmed') is True,'Reconfirm payment, dispute status and backup availability')
+   ref=clean(d,'reference');candidates=c.execute("SELECT * FROM job_offers WHERE job_id=? AND status='backup' ORDER BY responded_at,id",(id,)).fetchall()
+   backup=next((o for o in candidates if eligible(read(c,'providers',o['provider_id']),j)),None)
+   require(backup is not None,'No eligible standby; escalate to dispatch')
+   require(d.get('provider_id')==backup['provider_id'],'Select and reconfirm the first eligible standby')
+   c.execute("UPDATE job_offers SET status='withdrawn' WHERE job_id=? AND status='winner'",(id,))
+   c.execute("UPDATE job_offers SET status='winner' WHERE id=?",(backup['id'],))
+   c.execute("UPDATE jobs SET provider_id=? WHERE id=?",(backup['provider_id'],id));audit(c,id,'reassigned:'+ref,actor);return {'status':'assigned'}
   elif action=='offer':
    require(st=='paid','Payment must be verified');p=read(c,'providers',clean(d,'provider_id'));require(p['status']=='active' and p['expiry']>=date.today().isoformat(),'Provider not eligible')
-   require(all(p[k]==j[k] for k in ('brand','service','state','zip')),'Provider coverage mismatch');require(j['cost']==p['rate'],'Agreed provider rate mismatch')
+   require(all(p[k]==j[k] for k in ('brand','service','state','zip')),'Provider coverage mismatch');require(j['cost']==p['rate'] and p['available']==1,'Agreed provider rate or availability mismatch')
    c.execute("UPDATE jobs SET provider_id=?,status='offered' WHERE id=?",(p['id'],id))
   elif action=='start':
-   require(st=='assigned','Provider must accept first');p=read(c,'providers',j['provider_id']);require(p['status']=='active' and p['expiry']>=date.today().isoformat(),'Provider no longer eligible');c.execute("UPDATE jobs SET status='in_progress' WHERE id=?",(id,))
+   require(st=='assigned','Provider must accept first');p=read(c,'providers',j['provider_id']);require(p['status']=='active' and p['expiry']>=date.today().isoformat(),'Provider no longer eligible');c.execute("UPDATE jobs SET status='in_progress' WHERE id=?",(id,));c.execute("UPDATE job_offers SET status='closed' WHERE job_id=? AND status IN ('pending','backup')",(id,))
   elif action=='complete':
    require(st=='in_progress','Job must start first');require(d.get('verified') is True,'Completion evidence required');c.execute("UPDATE jobs SET qa_ref=?,status='qa_complete' WHERE id=?",(clean(d,'reference'),id))
   elif action=='approve_payout':
@@ -209,8 +255,8 @@ class Handler(BaseHTTPRequestHandler):
   self.send_response(status);self.send_header('Content-Type',ctype if ctype.startswith('image/') else ctype+'; charset=utf-8');self.send_header('Content-Length',str(len(body)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");self.end_headers();self.wfile.write(body)
  def do_GET(self):
   path=urlparse(self.path).path
-  if path in ('/','/workspace','/provider','/app.js','/style.css'):
-   f={'/':'welcome.html','/workspace':'index.html','/provider':'index.html','/app.js':'app.js','/style.css':'style.css'}[path];return self.send(200,(BASE/f).read_text(),{'/app.js':'text/javascript','/style.css':'text/css'}.get(path,'text/html'))
+  if path in ('/','/workspace','/provider','/enroll','/app.js','/style.css'):
+   f={'/':'welcome.html','/workspace':'index.html','/provider':'index.html','/enroll':'index.html','/app.js':'app.js','/style.css':'style.css'}[path];return self.send(200,(BASE/f).read_text(),{'/app.js':'text/javascript','/style.css':'text/css'}.get(path,'text/html'))
   if path in ('/bms-logo.jpg','/qnp-logo.jpg'):
    return self.send(200,base64.b64decode((BASE/(path[1:-4]+'.b64')).read_text()),'image/jpeg')
   if path=='/health':return self.send(200,{'status':'ok','mode':MODE,'snapshot_restore_check':BACKUP_STATUS})
@@ -218,9 +264,9 @@ class Handler(BaseHTTPRequestHandler):
   with db() as c:
    actor=self.actor(c)
    if path=='/api/staff' and actor in ('staff','owner'):
-    return self.send(200,{'role':actor,'providers':[public_provider(dict(x)) for x in c.execute('SELECT * FROM providers')],'jobs':[dict(x) for x in c.execute('SELECT * FROM jobs')],'financial_events':[dict(x) for x in c.execute('SELECT * FROM financial_events ORDER BY id DESC LIMIT 100')],'audit':[dict(x) for x in c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 100')]})
+    return self.send(200,{'role':actor,'providers':[public_provider(dict(x)) for x in c.execute('SELECT * FROM providers')],'jobs':[dict(x) for x in c.execute('SELECT * FROM jobs')],'job_offers':[dict(x) for x in c.execute('SELECT * FROM job_offers ORDER BY responded_at,id')],'financial_events':[dict(x) for x in c.execute('SELECT * FROM financial_events ORDER BY id DESC LIMIT 100')],'audit':[dict(x) for x in c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 100')]})
    if path=='/api/provider' and actor.startswith('PR-'):
-    return self.send(200,{'provider':public_provider(read(c,'providers',actor)),'offers':[dict(x) for x in c.execute("SELECT id,brand,service,state,zip,requested,cost,status FROM jobs WHERE provider_id=? AND status IN ('offered','assigned','in_progress')",(actor,))]})
+    return self.send(200,{'provider':public_provider(read(c,'providers',actor)),'offers':[dict(x) for x in c.execute("SELECT j.id,j.brand,j.service,j.state,j.zip,j.requested,j.cost,CASE WHEN j.provider_id=? THEN j.status WHEN o.status='pending' THEN 'offered' ELSE 'backup' END AS status FROM jobs j LEFT JOIN job_offers o ON o.job_id=j.id AND o.provider_id=? WHERE (j.provider_id=? AND j.status IN ('offered','assigned','in_progress')) OR (o.status IN ('pending','backup') AND j.status IN ('offered','assigned'))",(actor,actor,actor))]})
   self.send(403,{'error':'Access denied'})
  def do_POST(self):
   try:
