@@ -146,6 +146,18 @@ class Flow(unittest.TestCase):
   for slug,other in [('bms','Quick Notary Public LLC'),('qnp','Bonita Multi-Services LLC')]:
    for path in ('/','/enroll','/workspace','/provider'):
     with urllib.request.urlopen(self.base+'/'+slug+path) as r:self.assertNotIn(other,r.read().decode())
+ def test_public_brand_request(self):
+  server.MODE='pilot'
+  try:
+   d=dict(brand='QNP',service='Mobile notary',state='TN',zip='37201',consent=True,contact='Synthetic Contact',email='fake@example.invalid',requested='Synthetic time',scope='Synthetic scope')
+   self.req('/bms/api/public-request',d,expected=400)
+   self.req('/qnp/api/public-request',dict(d,ssn='not allowed'),expected=400)
+   self.assertNotIn('id',self.req('/qnp/api/public-request',d))
+   self.req('/qnp/api/public-request',d)
+   self.assertEqual(len(self.req('/qnp/api/staff',token=server.ADMIN)['jobs']),1)
+   self.assertEqual(len(self.req('/bms/api/staff',token=server.ADMIN)['jobs']),0)
+   self.assertIn('sync',[e['kind'] for e in self.req('/qnp/api/staff',token=server.ADMIN)['integrations']['recent']])
+  finally:server.MODE='sandbox'
  def test_snapshot_restore(self):
   import sqlite3
   base=dict(brand='QNP',service='Mobile notary',state='TN',zip='37201',consent=True,company='Fictional Provider',email='provider@example.invalid')
