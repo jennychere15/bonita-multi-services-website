@@ -130,6 +130,22 @@ class Flow(unittest.TestCase):
    page=r.read().decode();self.assertIn('Request BMS services',page);self.assertNotIn('access code',page);self.assertIn('bms-logo.jpg',page);self.assertIn('qnp-logo.jpg',page)
   with urllib.request.urlopen(self.base+'/workspace') as r:self.assertIn('Staff sign in',r.read().decode())
   with urllib.request.urlopen(self.base+'/provider') as r:self.assertIn('Provider sign in',r.read().decode())
+ def test_brand_scoping(self):
+  b=dict(brand='BMS',service='Bookkeeping',state='IL',zip='60601',consent=True,company='Fictional BMS',email='bms@example.invalid')
+  q=dict(b,brand='QNP',service='Mobile notary',company='Fictional QNP',email='qnp@example.invalid')
+  self.req('/bms/api/public-apply',q,expected=400)
+  self.req('/bms/api/public-apply',b)
+  self.req('/qnp/api/public-apply',q)
+  self.assertEqual(list(self.req('/bms/api/options')['services']),['BMS'])
+  roster=self.req('/bms/api/staff',token=server.ADMIN)
+  self.assertEqual([x['brand'] for x in roster['providers']],['BMS'])
+  self.assertTrue(all(x['entity']==roster['providers'][0]['id'] for x in roster['integrations']['recent']))
+  qp=self.req('/qnp/api/staff',token=server.ADMIN)['providers'][0]
+  self.assertIn('Credential information incomplete',qp['screening_flags'])
+  self.req('/bms/api/provider/credential-review',dict(id=qp['id'],source='https://example.invalid',reference='test',reviewed=True),server.ADMIN,expected=400)
+  for slug,other in [('bms','Quick Notary Public LLC'),('qnp','Bonita Multi-Services LLC')]:
+   for path in ('/','/enroll','/workspace','/provider'):
+    with urllib.request.urlopen(self.base+'/'+slug+path) as r:self.assertNotIn(other,r.read().decode())
  def test_snapshot_restore(self):
   import sqlite3
   base=dict(brand='QNP',service='Mobile notary',state='TN',zip='37201',consent=True,company='Fictional Provider',email='provider@example.invalid')
