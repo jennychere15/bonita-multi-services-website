@@ -53,7 +53,25 @@ class Flow(unittest.TestCase):
    with urllib.request.urlopen(self.base+'/'+name+'.jpg') as r:
     self.assertEqual(r.headers.get_content_type(),'image/jpeg');self.assertTrue(r.read().startswith(b'\xff\xd8'))
   with urllib.request.urlopen(self.base+'/') as r:
-   page=r.read().decode();self.assertIn('Provider intake',page);self.assertIn('bms-logo.jpg',page);self.assertIn('qnp-logo.jpg',page)
+   page=r.read().decode();self.assertIn('Request BMS services',page);self.assertNotIn('access code',page);self.assertIn('bms-logo.jpg',page);self.assertIn('qnp-logo.jpg',page)
+  with urllib.request.urlopen(self.base+'/workspace') as r:self.assertIn('Staff sign in',r.read().decode())
+  with urllib.request.urlopen(self.base+'/provider') as r:self.assertIn('Provider sign in',r.read().decode())
+ def test_snapshot_restore(self):
+  import sqlite3
+  base=dict(brand='QNP',service='Mobile notary',state='TN',zip='37201',consent=True,company='Fictional Provider',email='provider@example.invalid')
+  pid=self.req('/api/apply',base)['id']
+  path=server.backup_verify()
+  self.assertEqual(server.BACKUP_STATUS,'verified')
+  with sqlite3.connect(path) as c:self.assertEqual(c.execute('SELECT id FROM providers').fetchone()[0],pid)
+  self.assertEqual(self.req('/health')['snapshot_restore_check'],'verified')
+ def test_failed_auth_limiter(self):
+  server.AUTH_FAILURES.clear()
+  try:
+   for _ in range(20):self.req('/api/staff',token='synthetic-invalid',expected=403)
+   self.req('/api/staff',token=server.ADMIN,expected=403)
+  finally:server.AUTH_FAILURES.clear()
+  self.req('/api/staff',token=server.ADMIN)
+
  def test_service_gates(self):
   base=dict(brand='BMS',service='Office rental',state='TN',zip='37201',consent=True,company='Fictional',email='f@example.invalid')
   self.req('/api/apply',base,expected=400)
