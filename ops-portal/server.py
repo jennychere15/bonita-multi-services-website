@@ -5,6 +5,7 @@ from pathlib import Path
 from contextlib import closing
 from datetime import date, datetime, timezone
 from urllib.parse import urlparse
+import integrations
 
 BASE=Path(__file__).parent
 DB=os.environ.get('OPS_DB',str(BASE/'sandbox.sqlite3'))
@@ -45,10 +46,11 @@ def init():
  CREATE TABLE IF NOT EXISTS environment_binding(id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL, bms TEXT NOT NULL,qnp TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS financial_events(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL REFERENCES jobs(id),kind TEXT NOT NULL,brand TEXT NOT NULL,reference TEXT NOT NULL,amount INTEGER NOT NULL,actor TEXT NOT NULL,at TEXT DEFAULT CURRENT_TIMESTAMP,UNIQUE(kind,brand,reference));
  """)
-  for table, cols in {'providers':{'token_expires':'INTEGER','available':'INTEGER NOT NULL DEFAULT 1'},'jobs':{'merchant_account':'TEXT','hold_reason':'TEXT','prior_status':'TEXT','payment_verified_at':'TEXT','final_check_ref':'TEXT'}}.items():
+  for table, cols in {'providers':{'token_expires':'INTEGER','available':'INTEGER NOT NULL DEFAULT 1','business_phone':'TEXT','credential_type':'TEXT','credential_authority':'TEXT','declared_expiry':'TEXT','verification_source':'TEXT','verified_at':'TEXT','verification_ref':'TEXT','handbook_ack':'TEXT'},'jobs':{'merchant_account':'TEXT','hold_reason':'TEXT','prior_status':'TEXT','payment_verified_at':'TEXT','final_check_ref':'TEXT','dispatch_scope':'TEXT'}}.items():
    existing={r['name'] for r in c.execute('PRAGMA table_info('+table+')')}
    for k,v in cols.items():
     if k not in existing:c.execute('ALTER TABLE '+table+' ADD COLUMN '+k+' '+v)
+  integrations.init(c)
   binding=c.execute('SELECT mode,bms,qnp FROM environment_binding WHERE id=1').fetchone()
   expected=(MODE,MERCHANTS['BMS'],MERCHANTS['QNP'])
   if binding:require(tuple(binding)==expected,'Database belongs to another environment or merchant configuration')
@@ -107,7 +109,8 @@ def auth_failed(peer):
 
 def financial(c,j,kind,ref,amount,actor):
  c.execute('INSERT INTO financial_events(job_id,kind,brand,reference,amount,actor) VALUES(?,?,?,?,?,?)',(j['id'],kind,j['brand'],ref,amount,actor))
-def audit(c,e,a,actor): c.execute('INSERT INTO audit(entity,action,actor) VALUES(?,?,?)',(e,a,actor))
+def audit(c,e,a,actor):
+ row=c.execute('INSERT INTO audit(entity,action,actor) VALUES(?,?,?)',(e,a,actor));integrations.event(c,e,a,actor,row.lastrowid)
 def read(c,table,id):
  row=c.execute(f'SELECT * FROM {table} WHERE id=?',(id,)).fetchone();require(row is not None,'Not found');return dict(row)
 def public_provider(p):
@@ -120,6 +123,20 @@ def coverage(d):
  return brand,service,state,z
 def eligible(p,j):
  return p['status']=='active' and p['available']==1 and p['expiry']>=date.today().isoformat() and all(p[k]==j[k] for k in ('brand','service','state','zip')) and p['rate']==j['cost']
+def applicant_details(c,id,d):
+ phone=d.get('business_phone','').strip();require(not phone or re.fullmatch(r'[+0-9(). -]{7,24}',phone),'Invalid business phone')
+ typ=d.get('credential_type','').strip();authority=d.get('credential_authority','').strip();expiry=d.get('declared_expiry','').strip()
+ require(len(typ)<=80 and len(authority)<=100,'Credential detail too long')
+ if expiry:require(date.fromisoformat(expiry)>=date.today(),'Declared credential has expired')
+ c.execute('UPDATE providers SET business_phone=?,credential_type=?,credential_authority=?,declared_expiry=? WHERE id=?',(phone or None,typ or None,authority or None,expiry or None,id))
+def broadcast(c,j,actor,scope=None):
+ ps=[dict(p) for p in c.execute("SELECT * FROM providers WHERE brand=? AND service=? AND state=? AND zip=? AND status='active' AND available=1 AND rate=?",(j['brand'],j['service'],j['state'],j['zip'],j['cost']))]
+ ps=[p for p in ps if eligible(p,j)]
+ if not ps:return 0
+ c.execute("DELETE FROM job_offers WHERE job_id=?",(j['id'],))
+ c.executemany("INSERT INTO job_offers(job_id,provider_id) VALUES(?,?)",[(j['id'],p['id']) for p in ps])
+ c.execute("UPDATE jobs SET provider_id=NULL,status='offered',dispatch_scope=? WHERE id=?",(scope or j.get('dispatch_scope') or j['service'],j['id']))
+ audit(c,j['id'],'broadcast',actor);return len(ps)
 def route(c,path,d,actor):
  if MODE=='pilot' and path in ('/api/apply','/api/request'):
   require(actor in ('staff','owner'),'Closed pilot: staff-assisted intake only')
@@ -127,25 +144,28 @@ def route(c,path,d,actor):
  if path=='/api/public-apply':
   require(actor=='public','Use staff intake when signed in')
   require(not d.get('website_extra'),'Invalid application')
-  require(set(d)<=set('brand service state zip consent company email website_extra'.split()),'Only basic business contact and coverage details accepted')
+  require(set(d)<=set('brand service state zip consent company email website_extra business_phone credential_type credential_authority declared_expiry'.split()),'Only basic business contact and coverage details accepted')
   require(c.execute("SELECT COUNT(*) FROM audit WHERE action='public_application_attempt' AND at>=datetime('now','-1 day')").fetchone()[0]<200,'Application limit reached; please contact the company directly')
   b,s,st,z=coverage(d);require(s!='Office rental','Office rental is not a nationwide provider category')
   require(d.get('consent') is True,'Consent required');email=valid_email(d);company=clean(d,'company')
   id=uid('PR');audit(c,id,'public_application_attempt','public')
   result=c.execute('INSERT OR IGNORE INTO providers(id,brand,company,email,service,state,zip) VALUES(?,?,?,?,?,?,?)',(id,b,company,email,s,st,z))
-  if result.rowcount:audit(c,id,'applied_unverified','public')
+  if result.rowcount:applicant_details(c,id,d);audit(c,id,'applied_unverified','public')
   return {'message':'Application received for review. We will contact you if additional verification is needed. No assignment or approval is guaranteed.'}
  if path=='/api/apply':
   b,s,st,z=coverage(d);require(d.get('consent') is True,'Consent required');email=valid_email(d);company=clean(d,'company')
   old=c.execute('SELECT id FROM providers WHERE brand=? AND email=? AND service=? AND state=? AND zip=?',(b,email,s,st,z)).fetchone()
   if old:return {'message':'Application already on file; no duplicate created.'}
-  id=uid('PR');c.execute('INSERT INTO providers(id,brand,company,email,service,state,zip) VALUES(?,?,?,?,?,?,?)',(id,b,company,email,s,st,z));audit(c,id,'applied',actor);return {'id':id,'message':'Application received; approval is not guaranteed.'}
+  id=uid('PR');c.execute('INSERT INTO providers(id,brand,company,email,service,state,zip) VALUES(?,?,?,?,?,?,?)',(id,b,company,email,s,st,z));applicant_details(c,id,d);audit(c,id,'applied',actor);return {'id':id,'message':'Application received; approval is not guaranteed.'}
  if path=='/api/request':
   b,s,st,z=coverage(d);require(d.get('consent') is True,'Consent required')
   contact=clean(d,'contact');email=valid_email(d);requested=clean(d,'requested',80);scope=clean(d,'scope',300)
   old=c.execute("SELECT id FROM jobs WHERE brand=? AND email=? AND service=? AND state=? AND zip=? AND requested=? AND scope=? AND status NOT IN ('cancelled','reconciled')",(b,email,s,st,z,requested,scope)).fetchone()
   if old:return {'message':'Matching open request already exists.'}
   id=uid(b);c.execute('INSERT INTO jobs(id,brand,service,state,zip,contact,email,requested,scope) VALUES(?,?,?,?,?,?,?,?,?)',(id,b,s,st,z,contact,email,requested,scope));audit(c,id,'request',actor);return {'id':id,'message':'Request received; no appointment or fee is confirmed.'}
+ if path=='/api/provider/handbook':
+  require(actor.startswith('PR-'),'Provider access required');require(d.get('acknowledged') is True,'Acknowledgment required')
+  c.execute('UPDATE providers SET handbook_ack=CURRENT_TIMESTAMP WHERE id=?',(actor,));audit(c,actor,'handbook_acknowledged',actor);return {'acknowledged':True}
  if path=='/api/provider/availability':
   require(actor.startswith('PR-'),'Provider access required');require(type(d.get('available')) is bool,'Availability required')
   c.execute('UPDATE providers SET available=? WHERE id=?',(int(d['available']),actor));audit(c,actor,'availability_updated',actor);return {'available':d['available']}
@@ -166,8 +186,15 @@ def route(c,path,d,actor):
   action=enum(d,'action',['accept','decline']);status='assigned' if action=='accept' else 'paid'
   c.execute('UPDATE jobs SET status=?,provider_id=? WHERE id=?',(status,actor if action=='accept' else None,j['id']));audit(c,j['id'],action,actor);return {'status':status}
  require(actor in ('staff','owner'),'Staff access required')
+ if path=='/api/provider/credential-review':
+  require(actor in ('staff','owner'),'Staff access required');p=read(c,'providers',clean(d,'id'));require(p['status']=='applied','Applicant must be pending')
+  source=clean(d,'source',250);parsed=urlparse(source);require(parsed.scheme=='https' and parsed.hostname and not parsed.username and not parsed.password,'Official HTTPS registry or issuer URL required')
+  require(d.get('reviewed') is True,'Reviewer must confirm checking issuing authority')
+  ref=clean(d,'reference',160)
+  c.execute('UPDATE providers SET verification_source=?,verified_at=CURRENT_TIMESTAMP,verification_ref=? WHERE id=?',(source,ref,p['id']));audit(c,p['id'],'credential_reviewed',actor);return {'status':'review_recorded','message':'Reviewer evidence recorded; not provider activation.'}
  if path=='/api/provider/approve':
   require(actor=='owner','Owner approval required');p=read(c,'providers',clean(d,'id'));require(p['status']=='applied','Already reviewed');require(all(d.get(x) is True for x in ('credentials','agreement','insurance','payout_ready','owner_approved')),'All review gates required')
+  if MODE=='pilot':require(p['verification_source'] and p['verified_at'],'Record official credential review evidence before approval')
   expiry=clean(d,'expiry',10);require(date.fromisoformat(expiry)>=date.today(),'Credential expiry must be current')
   ref=clean(d,'reference');rate=cents(d,'rate');t=secrets.token_urlsafe(32)
   c.execute("UPDATE providers SET status='active',expiry=?,rate=?,approved_ref=?,token_hash=?,token_expires=? WHERE id=?",(expiry,rate,ref,tokenhash(t),int(time.time())+7*86400,p['id']));audit(c,p['id'],'approved',actor);return {'id':p['id'],'provider_token':t,'message':'One-time shown access token, expires in 7 days; deliver securely only to the approved provider.'}
@@ -201,13 +228,15 @@ def route(c,path,d,actor):
    if MODE=='pilot':require(re.fullmatch(r'pi_[A-Za-z0-9]+',ref),'Enter the actual Stripe PaymentIntent reference')
    financial(c,j,'payment_verified',ref,p,actor)
    c.execute("UPDATE jobs SET payment_ref=?,payment=?,merchant_account=?,payment_verified_at=CURRENT_TIMESTAMP,status='paid' WHERE id=?",(ref,p,account,id))
+   if d.get('auto_dispatch') is True:
+    scope=clean(d,'dispatch_scope',250);require(d.get('scope_sanitized') is True,'Confirm non-sensitive broadcast scope')
+    c.execute('UPDATE jobs SET dispatch_scope=? WHERE id=?',(scope,id));n=broadcast(c,read(c,'jobs',id),actor,scope)
+    audit(c,id,'verify_payment',actor);return {'status':'offered' if n else 'paid','offer_count':n,'message':'No eligible providers; dispatch review needed' if not n else 'Broadcast queued'}
   elif action=='broadcast':
    require(st=='paid','Payment must be verified')
-   ps=[dict(p) for p in c.execute("SELECT * FROM providers WHERE brand=? AND service=? AND state=? AND zip=? AND status='active' AND available=1 AND rate=?",(j['brand'],j['service'],j['state'],j['zip'],j['cost']))]
-   ps=[p for p in ps if eligible(p,j)];require(ps,'No eligible providers match this territory and agreed rate')
-   c.execute("DELETE FROM job_offers WHERE job_id=?",(id,))
-   c.executemany("INSERT INTO job_offers(job_id,provider_id) VALUES(?,?)",[(id,p['id']) for p in ps])
-   c.execute("UPDATE jobs SET provider_id=NULL,status='offered' WHERE id=?",(id,));audit(c,id,'broadcast',actor);return {'status':'offered','offer_count':len(ps)}
+   scope=clean(d,'dispatch_scope',250) if d.get('dispatch_scope') else j.get('dispatch_scope') or j['service']
+   if d.get('dispatch_scope'):require(d.get('scope_sanitized') is True,'Confirm non-sensitive broadcast scope')
+   n=broadcast(c,j,actor,scope);require(n,'No eligible providers match this territory and agreed rate');return {'status':'offered','offer_count':n}
   elif action=='reassign':
    require(st=='assigned','Only an unstarted confirmed job can be reassigned')
    require(d.get('settled') is True and d.get('no_dispute') is True and d.get('backup_confirmed') is True,'Reconfirm payment, dispute status and backup availability')
@@ -264,9 +293,9 @@ class Handler(BaseHTTPRequestHandler):
   with db() as c:
    actor=self.actor(c)
    if path=='/api/staff' and actor in ('staff','owner'):
-    return self.send(200,{'role':actor,'providers':[public_provider(dict(x)) for x in c.execute('SELECT * FROM providers')],'jobs':[dict(x) for x in c.execute('SELECT * FROM jobs')],'job_offers':[dict(x) for x in c.execute('SELECT * FROM job_offers ORDER BY responded_at,id')],'financial_events':[dict(x) for x in c.execute('SELECT * FROM financial_events ORDER BY id DESC LIMIT 100')],'audit':[dict(x) for x in c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 100')]})
+    return self.send(200,{'role':actor,'providers':[public_provider(dict(x)) for x in c.execute('SELECT * FROM providers')],'jobs':[dict(x) for x in c.execute('SELECT * FROM jobs')],'job_offers':[dict(x) for x in c.execute('SELECT * FROM job_offers ORDER BY responded_at,id')],'financial_events':[dict(x) for x in c.execute('SELECT * FROM financial_events ORDER BY id DESC LIMIT 100')],'audit':[dict(x) for x in c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 100')],'integrations':integrations.summary(c)})
    if path=='/api/provider' and actor.startswith('PR-'):
-    return self.send(200,{'provider':public_provider(read(c,'providers',actor)),'offers':[dict(x) for x in c.execute("SELECT j.id,j.brand,j.service,j.state,j.zip,j.requested,j.cost,CASE WHEN j.provider_id=? THEN j.status WHEN o.status='pending' THEN 'offered' ELSE 'backup' END AS status FROM jobs j LEFT JOIN job_offers o ON o.job_id=j.id AND o.provider_id=? WHERE (j.provider_id=? AND j.status IN ('offered','assigned','in_progress')) OR (o.status IN ('pending','backup') AND j.status IN ('offered','assigned'))",(actor,actor,actor))]})
+    return self.send(200,{'provider':public_provider(read(c,'providers',actor)),'handbook':integrations.HANDBOOK,'offers':[dict(x) for x in c.execute("SELECT j.id,j.brand,j.service,j.state,j.zip,j.requested,j.cost,j.dispatch_scope,CASE WHEN j.provider_id=? THEN j.status WHEN o.status='pending' THEN 'offered' ELSE 'backup' END AS status FROM jobs j LEFT JOIN job_offers o ON o.job_id=j.id AND o.provider_id=? WHERE (j.provider_id=? AND j.status IN ('offered','assigned','in_progress')) OR (o.status IN ('pending','backup') AND j.status IN ('offered','assigned'))",(actor,actor,actor))]})
   self.send(403,{'error':'Access denied'})
  def do_POST(self):
   try:
@@ -291,4 +320,5 @@ if __name__=='__main__':
   try:backup_verify();print('Startup snapshot restore-check verified',flush=True)
   except Exception:print('Snapshot verification failed; review disk and backup status',flush=True)
   threading.Thread(target=backup_daemon,daemon=True).start()
+  threading.Thread(target=integrations.worker,args=(db,MODE),daemon=True).start()
  ThreadingHTTPServer(('0.0.0.0' if MODE=='pilot' else '127.0.0.1',int(os.environ.get('PORT','8080'))),Handler).serve_forever()
