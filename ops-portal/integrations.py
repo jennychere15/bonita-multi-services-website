@@ -1,6 +1,6 @@
 """Durable, explicitly enabled Close CRM bridge. No payment API and no automatic qualification."""
 import base64, hashlib, json, os, re, sqlite3, time
-import bms_network
+import bms_network,bms_auth
 from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError, URLError
 from datetime import date
@@ -223,13 +223,15 @@ def notification(c,e,call=api):
  elif kind=='welcome':
   if p['status'] not in ('approved','active') or not p['expiry'] or p['expiry']<date.today().isoformat():return 'obsolete'
   subject='Welcome to our qualified service network'
-  body=('Welcome. Complete the current handbook and separately signed agreement acknowledgments before BMS dispatch activation. Your approved service is ' if p['brand']=='BMS' else 'Welcome. Your approved service is ')+p['service']+' in '+p['state']+' '+p['zip']+'. Sign in using the separate securely delivered access code: '+URL+'/'+p['brand'].lower()+'/provider\n\n'+handbook(p['brand'])
+  if p['brand']=='BMS' and bms_auth.configured(c):
+   body='Welcome. Set up your individual password and authenticator using the provider reference and one-time invitation issued securely by BMS. Then complete the handbook and signed-agreement acknowledgments before dispatch activation. '+URL+'/bms/provider\n\n'+handbook('BMS')
+  else:body=('Welcome. Complete the current handbook and separately signed agreement acknowledgments before BMS dispatch activation. Your approved service is ' if p['brand']=='BMS' else 'Welcome. Your approved service is ')+p['service']+' in '+p['state']+' '+p['zip']+'. Sign in using the separate securely delivered access code: '+URL+'/'+p['brand'].lower()+'/provider\n\n'+handbook(p['brand'])
  else:
   j=c.execute('SELECT * FROM jobs WHERE id=?',(e['job'],)).fetchone()
   if not j or j['status'] not in ('offered','assigned'):return 'obsolete'
   o=c.execute('SELECT status,expires_at,round_token FROM job_offers WHERE job_id=? AND provider_id=?',(e['job'],p['id'])).fetchone()
   if p['status']!='active' or not p['available'] or not p['expiry'] or p['expiry']<date.today().isoformat():return 'obsolete'
-  if p['brand']=='BMS' and (not bms_network.ready(p) or (kind=='offer' and (not o or not o['expires_at'] or o['expires_at']<=int(time.time()) or e.get('offer_round')!=o['round_token']))):return 'obsolete'
+  if p['brand']=='BMS' and (not bms_network.ready(p) or (bms_auth.configured(c) and not bms_auth.provider_ready(c,p['id'])) or (kind=='offer' and (not o or not o['expires_at'] or o['expires_at']<=int(time.time()) or e.get('offer_round')!=o['round_token']))):return 'obsolete'
   if kind=='offer' and not ((o and o['status']=='pending') or (not o and j['provider_id']==p['id'] and j['status']=='offered')):return 'obsolete'
   if kind=='winner' and j['provider_id']!=p['id']:return 'obsolete'
   if kind=='backup' and (not o or o['status']!='backup'):return 'obsolete'
