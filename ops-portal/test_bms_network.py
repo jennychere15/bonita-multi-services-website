@@ -249,7 +249,107 @@ class BMS(Flow):
   self.req('/qnp/api/provider',token=t,expected=403)
   self.assertEqual(self.req('/qnp/api/staff',token=server.ADMIN)['providers'],[])
 
+ def test_customer_secure_review_cutover(self):
+  server.MODE='pilot'
+  try:
+   with patch.dict(os.environ,{'OPS_BMS_PUBLIC_INTAKE':'yes'}):
+    with ThreadPoolExecutor(max_workers=5) as ex:list(ex.map(lambda _:self.req('/bms/api/public-request',self.basereq),range(5)))
+    self.req('/bms/api/public-request',dict(self.basereq,submission_key='another_submission_0002',scope=' FICTIONAL   service '))
+    self.req('/bms/api/public-request',dict(self.basereq,scope='different'),expected=400)
+    self.req('/bms/api/public-request',dict(self.basereq,ssn='forbidden'),expected=400)
+    self.req('/bms/api/request',self.basereq,expected=400)
+    self.assertEqual(self.roster()['jobs'],[])
+    self.assertEqual(self.roster()['integrations']['counts'],{})
+    self.assertNotIn('customer_review',self.roster())
+    owner=self.req('/bms/api/staff',token=server.OWNER)
+    self.assertEqual(len(owner['customer_review']),1)
+    rid=owner['customer_review'][0]['id']
+    review=dict(id=rid,action='accept',reference='verified fictional contact',verified=True)
+    self.req('/bms/api/customer/review',review,server.ADMIN,400)
+    self.req('/qnp/api/customer/review',review,server.OWNER,400)
+    self.req('/api/customer/review',review,server.OWNER,400)
+    self.req('/bms/api/customer/review',dict(review,verified=False),server.OWNER,400)
+    j=self.req('/bms/api/customer/review',review,server.OWNER)['id']
+    self.req('/bms/api/customer/review',review,server.OWNER,400)
+    self.req('/bms/api/public-request',self.basereq)
+    self.req('/bms/api/public-request',dict(self.basereq,submission_key='third_submission_0003'))
+    owner=self.req('/bms/api/staff',token=server.OWNER)
+    self.assertEqual(owner['customer_review'],[])
+    self.assertEqual(len(owner['jobs']),1)
+    self.assertEqual(owner['jobs'][0]['id'],j)
+    self.assertEqual(owner['jobs'][0]['intake_phone'],self.basereq['intake_phone'])
+    self.assertEqual(owner['integrations']['counts'],{'queued':1})
+    self.assertEqual(owner['financial_events'],[])
+    self.req('/bms/api/public-request',dict(self.basereq,submission_key='fourth_submission_0004',scope='another request'))
+    with server.db() as c:c.execute("UPDATE bms_customer_review SET created_at=datetime('now','-31 days')")
+    self.req('/bms/api/public-request',self.basereq)
+    self.assertEqual(self.req('/bms/api/staff',token=server.OWNER)['customer_review'],[])
+  finally:server.MODE='sandbox'
+ def test_individual_owner_staff_mfa_and_scope(self):
+  import bms_auth,base64
+  pw='Fictional-long-password-42'
+  def confirm(r):
+   secret=base64.b32decode(r['secret']);otp=bms_auth.otp(secret,int(time.time())//30)
+   return self.req('/bms/api/auth/finish',dict(setup_token=r['setup_token'],otp=otp)),otp
+  with patch.dict(os.environ,{'OPS_BMS_MFA_SETUP':'yes','OPS_BMS_OWNER_EMAIL':'owner@example.invalid'}):
+   self.assertTrue(self.req('/bms/api/options')['bms_mfa_setup'])
+   data=dict(kind='owner',identifier='owner@example.invalid',name='Fictional Owner',code=server.OWNER,password=pw)
+   self.req('/qnp/api/auth/start',data,expected=400)
+   self.req('/bms/api/auth/start',dict(data,code='wrong'*10),expected=400)
+   setup=self.req('/bms/api/auth/start',data)
+   self.req('/bms/api/auth/finish',dict(setup_token=setup['setup_token'],otp='invalid'),expected=400)
+   result,otp=confirm(setup);t=result['token']
+   self.assertEqual(len(result['recovery_codes']),10)
+   self.assertTrue(self.req('/bms/api/options')['bms_mfa_enforced'])
+   self.req('/bms/api/auth/start',data,expected=400)
+   self.req('/bms/api/staff',token=server.OWNER,expected=403)
+   self.req('/bms/api/staff',token=server.ADMIN,expected=403)
+   self.req('/qnp/api/staff',token=t,expected=403)
+   self.assertEqual(self.req('/api/staff',token=server.OWNER)['brand'],'QNP')
+   self.req('/qnp/api/staff',token=server.OWNER)
+   self.assertEqual(self.req('/bms/api/staff',token=t)['role'],'owner')
+   invitation=dict(email='staff@example.invalid',name='Fictional Staff',verified=True)
+   self.req('/bms/api/auth/invite',invitation,server.OWNER,400)
+   invite=self.req('/bms/api/auth/invite',invitation,t)
+   st,_=confirm(self.req('/bms/api/auth/start',dict(kind='staff',identifier=invite['identifier'],code=invite['code'],password=pw)))
+   self.assertEqual(self.req('/bms/api/staff',token=st['token'])['role'],'staff')
+   self.req('/bms/api/auth/invite',invitation,st['token'],400)
+   self.req('/bms/api/auth/revoke',dict(identifier=invite['identifier'],confirmed=True),t)
+   self.req('/bms/api/staff',token=st['token'],expected=403)
+   self.req('/bms/api/auth/login',dict(identifier=data['identifier'],password=pw,otp=otp),expected=400)
+   login=dict(identifier=data['identifier'],password=pw,otp=result['recovery_codes'][0])
+   second=self.req('/bms/api/auth/login',login)['token']
+   self.req('/bms/api/auth/login',login,expected=400)
+   self.req('/bms/api/auth/logout',{},second);self.req('/bms/api/staff',token=second,expected=403)
+   with server.db() as c:c.execute("UPDATE bms_auth_sessions SET last_seen=0")
+   self.req('/bms/api/staff',token=t,expected=403)
+   self.assertEqual(bms_auth.otp(b'12345678901234567890',1),'287082')
+   from pathlib import Path
+   key=Path(server.DB).parent/'bms-mfa.key'
+   self.assertTrue(key.exists());self.assertEqual(key.stat().st_mode & 0o077,0)
+   self.assertTrue((key.parent/'backups'/'bms-mfa.key').exists())
+   self.assertTrue(server.backup_verify().exists())
+   key.unlink()
+   self.req('/bms/api/auth/login',dict(identifier=data['identifier'],password=pw,otp=result['recovery_codes'][1]),expected=400)
+ def test_individual_provider_mfa_and_dispatch(self):
+  import bms_auth,base64
+  p=self.apply();inv=self.approve(p,False);j=self.job();self.pay(j)
+  with patch.dict(os.environ,{'OPS_BMS_MFA_SETUP':'yes','OPS_BMS_OWNER_EMAIL':'owner@example.invalid'}):
+   self.req('/bms/api/provider',token=inv,expected=403)
+   self.assertEqual(self.act(j,'broadcast')['offer_count'],0)
+   d=dict(kind='provider',identifier=p,code=inv,password='Fictional-long-password-42')
+   setup=self.req('/bms/api/auth/start',d)
+   otp=bms_auth.otp(base64.b32decode(setup['secret']),int(time.time())//30)
+   result=self.req('/bms/api/auth/finish',dict(setup_token=setup['setup_token'],otp=otp));token=result['token']
+   self.req('/bms/api/auth/start',d,expected=400)
+   self.req('/bms/api/provider/handbook',dict(acknowledged=True,agreement_acknowledged=True,version=bms_network.HANDBOOK_VERSION),token)
+   self.assertEqual(self.act(j,'broadcast')['offer_count'],1)
+   offer=self.offers(token)[0]
+   self.assertEqual(self.respond(token,j,offer['offer_token'])['status'],'winner')
+   self.req('/qnp/api/provider',token=token,expected=403)
+
+if __name__=='__main__':unittest.main()
+
 # Keep legacy test selection separate; only BMS-specific methods run in this class.
 for _name in tuple(n for n in dir(Flow) if n.startswith('test_')):setattr(BMS,_name,None)
 del Flow
-if __name__=='__main__':unittest.main()
