@@ -7,6 +7,7 @@ from datetime import date, datetime, timezone
 from urllib.parse import urlparse
 import integrations
 import bms_network
+import bms_auth
 
 BASE=Path(__file__).parent
 DB=os.environ.get('OPS_DB',str(BASE/'sandbox.sqlite3'))
@@ -58,6 +59,7 @@ def init():
    for k,v in cols.items():
     if k not in existing:c.execute('ALTER TABLE '+table+' ADD COLUMN '+k+' '+v)
   bms_network.init(c)
+  bms_auth.init(c)
   integrations.init(c)
   binding=c.execute('SELECT mode,bms,qnp FROM environment_binding WHERE id=1').fetchone()
   expected=(MODE,MERCHANTS['BMS'],MERCHANTS['QNP'])
@@ -85,6 +87,10 @@ def backup_verify():
     require(c.execute('PRAGMA integrity_check').fetchone()[0]=='ok','Backup integrity check failed')
     require(tuple(c.execute('SELECT mode,bms,qnp FROM environment_binding WHERE id=1').fetchone())==(MODE,MERCHANTS['BMS'],MERCHANTS['QNP']),'Backup environment mismatch')
     c.execute('SELECT COUNT(*) FROM jobs').fetchone();c.execute('SELECT COUNT(*) FROM providers').fetchone()
+    marker=c.execute("SELECT value FROM bms_auth_state WHERE key='key_digest'").fetchone()
+    if marker:
+     for key in (Path(DB).parent/'bms-mfa.key',directory/'bms-mfa.key'):
+      require(key.is_file() and not key.is_symlink() and key.stat().st_mode & 0o077==0 and hashlib.sha256(key.read_bytes()).hexdigest()==marker[0],'MFA key restore check failed')
    os.replace(tmp,target);BACKUP_STATUS='verified';return target
   except Exception:
    BACKUP_STATUS='failed';raise
@@ -96,7 +102,7 @@ def dispatch_deadline_daemon():
   time.sleep(30)
   try:
    with db() as c:
-    c.execute('BEGIN IMMEDIATE');bms_network.sweep(c,int(time.time()),audit)
+    c.execute('BEGIN IMMEDIATE');bms_network.sweep(c,int(time.time()),audit);bms_auth.prune(c)
   except Exception:print('Dispatch expiry check failed; review portal',flush=True)
 
 def backup_daemon():
@@ -124,9 +130,9 @@ def auth_failed(peer):
   AUTH_FAILURES[peer]=(count+1,until)
 
 def financial(c,j,kind,ref,amount,actor):
- c.execute('INSERT INTO financial_events(job_id,kind,brand,reference,amount,actor) VALUES(?,?,?,?,?,?)',(j['id'],kind,j['brand'],ref,amount,actor))
+ c.execute('INSERT INTO financial_events(job_id,kind,brand,reference,amount,actor) VALUES(?,?,?,?,?,?)',(j['id'],kind,j['brand'],ref,amount,actor+':'+c.bms_account_id if getattr(c,'bms_account_id',None) else actor))
 def audit(c,e,a,actor):
- row=c.execute('INSERT INTO audit(entity,action,actor) VALUES(?,?,?)',(e,a,actor));integrations.event(c,e,a,actor,row.lastrowid)
+ row=c.execute('INSERT INTO audit(entity,action,actor) VALUES(?,?,?)',(e,a,actor+':'+c.bms_account_id if getattr(c,'bms_account_id',None) else actor));integrations.event(c,e,a,actor,row.lastrowid)
 def read(c,table,id):
  row=c.execute(f'SELECT * FROM {table} WHERE id=?',(id,)).fetchone();require(row is not None,'Not found');return dict(row)
 def scoped_path(path):
@@ -137,9 +143,16 @@ def scoped_actor(c,actor,brand):
  if brand and actor.startswith('PR-') and read(c,'providers',actor)['brand']!=brand:return 'public'
  return actor
 def guard_brand(c,brand,path,d,actor):
- if path=='/api/enrollment/review':
+ if path in ('/api/enrollment/review','/api/customer/review'):
   require(brand=='BMS' and actor=='owner','BMS owner access required')
- if not brand:return
+ if not brand:
+  # Once the BMS migration starts, unscoped protected routes may not read or modify BMS.
+  if bms_auth.configured(c):
+   target=d.get('brand')
+   if path in ('/api/job','/api/provider/respond'):target=read(c,'jobs',clean(d,'id'))['brand']
+   elif path in ('/api/provider/credential-review','/api/provider/approve','/api/provider/renew','/api/provider/suspend'):target=read(c,'providers',clean(d,'id'))['brand']
+   require(target!='BMS','Use the dedicated BMS portal')
+  return
  if actor=='public' and path not in ('/api/public-apply','/api/apply','/api/request','/api/public-request'):raise Problem('Access denied')
  if path in ('/api/apply','/api/public-apply','/api/request','/api/public-request'):
   require(d.get('brand')==brand,'This portal accepts only its own company records')
@@ -181,7 +194,7 @@ def coverage(d):
  return brand,service,state,z
 def eligible(p,j,c=None):
  valid=p['status']=='active' and p['available']==1 and bool(p['expiry']) and p['expiry']>=date.today().isoformat() and all(p[k]==j[k] for k in ('brand','service','state','zip')) and p['rate']==j['cost']
- if p['brand']=='BMS':valid=valid and bms_network.ready(p) and (c is None or not bms_network.same_window_conflict(c,p,j))
+ if p['brand']=='BMS':valid=valid and bms_network.ready(p) and (c is None or not bms_network.same_window_conflict(c,p,j) and (not bms_auth.configured(c) or bms_auth.provider_ready(c,p['id'])))
  return valid
 def applicant_values(d):
  for key in ('business_phone','credential_type','credential_authority','declared_expiry'):require(isinstance(d.get(key,''),str),'Invalid '+key)
@@ -244,6 +257,51 @@ def review_enrollment(c,d,actor):
  audit(c,pid,'applied',actor)
  return {'id':pid,'message':'Contact verified and application queued for CRM review. Not approved or eligible for dispatch.'}
 
+def open_job_match(c,b,email,s,st,z,requested,scope):
+ return next((x for x in c.execute("SELECT id,requested,scope FROM jobs WHERE brand=? AND email=? AND service=? AND state=? AND zip=? AND status NOT IN ('cancelled','reconciled')",(b,email,s,st,z)) if bms_network.normalize(x['scope'])==bms_network.normalize(scope) and bms_network.normalize(x['requested'])==bms_network.normalize(requested)),None)
+
+def quarantine_customer(c,d,b,s,st,z,contact,email,requested,scope,phone,key):
+ # Normalize duplicate identities independently of the client retry key. No live writes to CRM or ledger.
+ payload=dict(brand=b,service=s,state=st,zip=z,contact=contact,email=email,requested=requested,scope=scope,intake_phone=phone,consent=True)
+ hashed=bms_network.digest(payload)
+ identity=bms_network.digest([email,s,st,z,bms_network.normalize(requested),bms_network.normalize(scope)])
+ previous=c.execute('SELECT payload_hash FROM bms_customer_submissions WHERE submission_key=?',(key,)).fetchone()
+ if previous:
+  require(previous['payload_hash']==hashed,'Submission key conflict')
+  return
+ # Keep a replay marker for both duplicate and new submissions, without returning a private ID.
+ existing=c.execute('SELECT id FROM bms_customer_review WHERE identity_key=?',(identity,)).fetchone()
+ existing=existing or open_job_match(c,b,email,s,st,z,requested,scope)
+ if existing:
+  c.execute('INSERT INTO bms_customer_submissions(submission_key,payload_hash,entity) VALUES(?,?,?)',(key,hashed,existing['id']))
+  return
+ require(c.execute('SELECT COUNT(*) FROM bms_customer_review').fetchone()[0]<1000,'Intake is temporarily at capacity; please contact BMS')
+ email_hash=bms_network.digest(email)
+ require(c.execute("SELECT COUNT(*) FROM bms_customer_review WHERE email_hash=? AND created_at>=datetime('now','-1 day')",(email_hash,)).fetchone()[0]<5,'Daily request limit reached; please contact BMS')
+ id=uid('CR')
+ c.execute('INSERT INTO bms_customer_review(id,identity_key,payload,email_hash) VALUES(?,?,?,?)',(id,identity,json.dumps(payload),email_hash))
+ c.execute('INSERT INTO bms_customer_submissions(submission_key,payload_hash,entity) VALUES(?,?,?)',(key,hashed,id))
+
+def review_customer(c,d,actor):
+ require(actor=='owner','BMS owner access required')
+ require(set(d)<={'id','action','reference','verified'},'Invalid review data')
+ id=clean(d,'id');action=enum(d,'action',['accept','discard'])
+ record=c.execute('SELECT payload FROM bms_customer_review WHERE id=?',(id,)).fetchone()
+ require(record is not None,'Request already reviewed or not found')
+ if action=='discard':
+  c.execute('DELETE FROM bms_customer_review WHERE id=?',(id,));audit(c,id,'customer_request_discarded',actor);return {'message':'Unverified request discarded.'}
+ require(d.get('verified') is True,'Confirm customer identity, request authority and contact permission before CRM sync')
+ ref=clean(d,'reference',160);v=json.loads(record['payload']);b,s,st,z=coverage(v);require(b=='BMS','BMS review only')
+ email=valid_email(v);contact=clean(v,'contact');requested=clean(v,'requested',80);scope=clean(v,'scope',300);phone=clean(v,'intake_phone',24)
+ old=open_job_match(c,b,email,s,st,z,requested,scope)
+ if old:
+  c.execute('DELETE FROM bms_customer_review WHERE id=?',(id,));audit(c,id,'customer_request_duplicate_review',actor);return {'message':'Existing open request retained; no duplicate.'}
+ jid=uid('BMS')
+ c.execute('INSERT INTO jobs(id,brand,service,state,zip,contact,email,requested,scope,intake_phone) VALUES(?,?,?,?,?,?,?,?,?,?)',(jid,b,s,st,z,contact,email,requested,scope,phone))
+ c.execute('DELETE FROM bms_customer_review WHERE id=?',(id,))
+ audit(c,id,'customer_contact_verified:'+ref,actor);audit(c,jid,'request',actor)
+ return {'id':jid,'message':'Verified request released for CRM and scope review. No booking, payment or assignment is confirmed.'}
+
 def broadcast(c,j,actor,scope=None):
  ps=[dict(p) for p in c.execute("SELECT * FROM providers WHERE brand=? AND service=? AND state=? AND zip=? AND status='active' AND available=1 AND rate=?",(j['brand'],j['service'],j['state'],j['zip'],j['cost']))]
  ps=[p for p in ps if eligible(p,j,c)]
@@ -258,6 +316,8 @@ def broadcast(c,j,actor,scope=None):
 def route(c,path,d,actor):
  if path=='/api/enrollment/review':
   return review_enrollment(c,d,actor)
+ if path=='/api/customer/review':
+  return review_customer(c,d,actor)
  if path=='/api/public-apply' and d.get('brand')=='BMS':
   require(bms_network.enrollment_enabled(MODE),'BMS self-service enrollment is not yet open')
  if path=='/api/public-request' and d.get('brand')=='BMS':
@@ -296,14 +356,18 @@ def route(c,path,d,actor):
    require(actor=='public','Use staff intake when signed in')
    require(set(d)<=set(('brand service state zip consent contact email requested scope website_extra'+(' intake_phone submission_key' if d.get('brand')=='BMS' else '')).split()),'Only non-sensitive inquiry details accepted')
    require(not d.get('website_extra'),'Invalid inquiry')
-   require(c.execute("SELECT COUNT(*) FROM audit WHERE action='public_request_attempt' AND at>=datetime('now','-1 day')").fetchone()[0]<200,'Inquiry limit reached; contact the company directly')
-   audit(c,uid('IN'),'public_request_attempt','public')
+   attempt='bms_public_request_attempt' if d.get('brand')=='BMS' and MODE=='pilot' else 'public_request_attempt'
+   require(c.execute("SELECT COUNT(*) FROM audit WHERE action=? AND at>=datetime('now','-1 day')",(attempt,)).fetchone()[0]<200,'Inquiry limit reached; contact the company directly')
+   audit(c,uid('IN'),attempt,'public')
   b,s,st,z=coverage(d);require(d.get('consent') is True,'Consent required')
   contact=clean(d,'contact');email=valid_email(d);requested=clean(d,'requested',80);scope=clean(d,'scope',300)
   key=None;phone=None
   if b=='BMS' and path=='/api/public-request':
    phone=clean(d,'intake_phone',24);require(re.fullmatch(r'[+0-9(). -]{7,24}',phone),'Invalid phone')
    key=clean(d,'submission_key',64);require(re.fullmatch(r'[a-zA-Z0-9_-]{16,64}',key),'Invalid submission key')
+   if MODE=='pilot':
+    quarantine_customer(c,d,b,s,st,z,contact,email,requested,scope,phone,key)
+    return {'message':'Request received for contact and scope review. No appointment, payment or assignment is confirmed.'}
    hashed=bms_network.digest({k:v for k,v in d.items() if k!='submission_key'})
    previous=c.execute('SELECT payload_hash FROM bms_submission_keys WHERE key=?',(key,)).fetchone()
    if previous:require(previous['payload_hash']==hashed,'Submission key conflict');return {'message':'Request received; no appointment or fee is confirmed.'}
@@ -369,10 +433,13 @@ def route(c,path,d,actor):
   if p['brand']=='BMS':require(p.get('verified_expiry') and expiry<=p['verified_expiry'],'Approval cannot exceed independently reviewed expiry')
   ref=clean(d,'reference');rate=cents(d,'rate');t=secrets.token_urlsafe(32)
   stage='approved' if p['brand']=='BMS' else 'active'
-  c.execute("UPDATE providers SET status=?,expiry=?,rate=?,approved_ref=?,token_hash=?,token_expires=? WHERE id=?",(stage,expiry,rate,ref,tokenhash(t),int(time.time())+7*86400,p['id']));audit(c,p['id'],'approved',actor);return {'id':p['id'],'provider_token':t,'message':'One-time shown access token, expires in 7 days; deliver securely only to the approved provider.'}
+  c.execute("UPDATE providers SET status=?,expiry=?,rate=?,approved_ref=?,token_hash=?,token_expires=? WHERE id=?",(stage,expiry,rate,ref,tokenhash(t),int(time.time())+7*86400,p['id']));audit(c,p['id'],'approved',actor);return {'id':p['id'],'provider_token':t,'message':('One-time MFA enrollment invitation, expires in 7 days; deliver securely only to the verified provider, with their provider reference.' if p['brand']=='BMS' and bms_auth.configured(c) else 'One-time shown access token, expires in 7 days; deliver securely only to the approved provider.')}
  if path=='/api/provider/renew':
   require(actor=='owner','Owner approval required');p=read(c,'providers',clean(d,'id'));require(p['status'] in ('active','approved') and p['expiry']>=date.today().isoformat(),'Provider not eligible')
-  t=secrets.token_urlsafe(32);c.execute('UPDATE providers SET token_hash=?,token_expires=? WHERE id=?',(tokenhash(t),int(time.time())+7*86400,p['id']));audit(c,p['id'],'token_renewed',actor);return {'provider_token':t}
+  if p['brand']=='BMS' and bms_auth.configured(c):
+   require(not bms_auth.provider_ready(c,p['id']),'Revoke the individual account first if recovery is required')
+   c.execute('DELETE FROM bms_auth_setup WHERE identifier=?',(p['id'],))
+  t=secrets.token_urlsafe(32);c.execute('UPDATE providers SET token_hash=?,token_expires=? WHERE id=?',(tokenhash(t),int(time.time())+7*86400,p['id']));audit(c,p['id'],'token_renewed',actor);return {'provider_token':t,'id':p['id']}
  if path=='/api/provider/suspend':
   p=read(c,'providers',clean(d,'id'));require(p['status'] in ('active','approved'),'Not active');c.execute("UPDATE providers SET status='suspended',token_hash=NULL WHERE id=?",(p['id'],));audit(c,p['id'],'suspended',actor);return {'status':'suspended'}
  if path=='/api/job':
@@ -443,17 +510,24 @@ def route(c,path,d,actor):
 
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args): pass
- def actor(self,c):
+ def actor(self,c,brand=None):
   auth=self.headers.get('Authorization','')
   if not auth.startswith('Bearer '):return 'public'
   peer=self.client_address[0]
   if auth_limited(peer):return 'public'
   t=auth[7:]
   if len(t)>256:auth_failed(peer);return 'public'
-  if ADMIN and hmac.compare_digest(t,ADMIN):return 'staff'
-  if OWNER and hmac.compare_digest(t,OWNER):return 'owner'
+  if brand=='BMS' and t.startswith('bms1_'):
+   a=bms_auth.authenticate(c,t)
+   if a:
+    c.bms_account_id=a['id'];return a['provider_id'] if a['role']=='provider' else a['role']
+   auth_failed(peer);return 'public'
+  if ADMIN and hmac.compare_digest(t,ADMIN):return 'public' if brand=='BMS' and bms_auth.enforced(c) else 'staff'
+  if OWNER and hmac.compare_digest(t,OWNER):return 'public' if brand=='BMS' and bms_auth.enforced(c) else 'owner'
   p=c.execute("SELECT id FROM providers WHERE token_hash=? AND status IN ('active','approved') AND token_expires>? AND expiry>=date('now')",(tokenhash(t),int(time.time()))).fetchone()
-  if p:return p['id']
+  if p:
+   if bms_auth.configured(c) and read(c,'providers',p['id'])['brand']=='BMS':return 'public'
+   return p['id']
   auth_failed(peer);return 'public'
  def send(self,status,body,ctype='application/json'):
   if isinstance(body,dict):body=json.dumps(body)
@@ -467,14 +541,20 @@ class Handler(BaseHTTPRequestHandler):
   if path in ('/bms-logo.jpg','/qnp-logo.jpg'):
    return self.send(200,base64.b64decode((BASE/(path[1:-4]+'.b64')).read_text()),'image/jpeg')
   if path=='/health':return self.send(200,{'status':'ok','mode':MODE,'snapshot_restore_check':BACKUP_STATUS})
-  if path=='/api/options':return self.send(200,{'services':({brand:SERVICES[brand]} if brand else SERVICES),'states':sorted(STATES),'mode':MODE,'bms_public_intake':bms_network.enabled(MODE),'bms_public_enrollment':bms_network.enrollment_enabled(MODE),'bms_handbook_version':bms_network.HANDBOOK_VERSION})
+  if path=='/api/options':
+   with db() as c:
+    return self.send(200,{'services':({brand:SERVICES[brand]} if brand else SERVICES),'states':sorted(STATES),'mode':MODE,'bms_public_intake':bms_network.enabled(MODE),'bms_public_enrollment':bms_network.enrollment_enabled(MODE),'bms_handbook_version':bms_network.HANDBOOK_VERSION,**({'bms_mfa_setup':bms_auth.configured(c),'bms_mfa_enforced':bms_auth.enforced(c)} if brand=='BMS' else {})})
   with db() as c:
-   actor=scoped_actor(c,self.actor(c),brand)
+   actor=scoped_actor(c,self.actor(c,brand),brand)
+   # Legacy unscoped dashboard must not expose protected BMS objects.
+   if brand is None and bms_auth.configured(c):brand='QNP'
    if path=='/api/staff' and actor in ('staff','owner'):
     providers=[public_provider(dict(x)) for x in c.execute('SELECT * FROM providers WHERE (? IS NULL OR brand=?)',(brand,brand))]
+    if brand=='BMS' and bms_auth.configured(c):
+     for p in providers:p['mfa_ready']=bms_auth.provider_ready(c,p['id'])
     jobs=[dict(x) for x in c.execute('SELECT * FROM jobs WHERE (? IS NULL OR brand=?)',(brand,brand))]
     ids={x['id'] for x in providers+jobs};jobids={x['id'] for x in jobs}
-    return self.send(200,{'role':actor,'brand':brand,'providers':providers,'jobs':jobs,'job_offers':[dict(x) for x in c.execute('SELECT * FROM job_offers ORDER BY responded_at,id') if x['job_id'] in jobids],'financial_events':[dict(x) for x in c.execute('SELECT * FROM financial_events WHERE (? IS NULL OR brand=?) ORDER BY id DESC LIMIT 100',(brand,brand))],'audit':[dict(x) for x in c.execute('SELECT * FROM audit ORDER BY id DESC') if not brand or x['entity'] in ids][:100],'integrations':integrations.summary(c,brand),**({'enrollment_review':[dict(id=x['id'],created_at=x['created_at'],**json.loads(x['payload'])) for x in c.execute('SELECT id,created_at,payload FROM bms_enrollment_review ORDER BY created_at,id LIMIT 1000')]} if brand=='BMS' and actor=='owner' else {})})
+    return self.send(200,{'role':actor,'brand':brand,**({'individual_account':getattr(c,'bms_account_id',None),'mfa_enforced':bms_auth.enforced(c),'accounts':[dict(x) for x in c.execute('SELECT identifier,name,role,enabled FROM bms_accounts ORDER BY role,identifier')] if actor=='owner' and getattr(c,'bms_account_id',None) else []} if brand=='BMS' else {}),'providers':providers,'jobs':jobs,'job_offers':[dict(x) for x in c.execute('SELECT * FROM job_offers ORDER BY responded_at,id') if x['job_id'] in jobids],'financial_events':[dict(x) for x in c.execute('SELECT * FROM financial_events WHERE (? IS NULL OR brand=?) ORDER BY id DESC LIMIT 100',(brand,brand))],'audit':[dict(x) for x in c.execute('SELECT * FROM audit ORDER BY id DESC') if not brand or x['entity'] in ids][:100],'integrations':integrations.summary(c,brand),**({'enrollment_review':[dict(id=x['id'],created_at=x['created_at'],**json.loads(x['payload'])) for x in c.execute('SELECT id,created_at,payload FROM bms_enrollment_review ORDER BY created_at,id LIMIT 1000')]} if brand=='BMS' and actor=='owner' else {}),**({'customer_review':[dict(id=x['id'],created_at=x['created_at'],**json.loads(x['payload'])) for x in c.execute('SELECT id,created_at,payload FROM bms_customer_review ORDER BY created_at,id LIMIT 1000')]} if brand=='BMS' and actor=='owner' else {})})
    if path=='/api/provider' and actor.startswith('PR-'):
     p=public_provider(read(c,'providers',actor))
     if p['brand']=='BMS':
@@ -488,10 +568,20 @@ class Handler(BaseHTTPRequestHandler):
    if origin:require(urlparse(origin).netloc==self.headers.get('Host') and (MODE=='sandbox' or origin.startswith('https://')),'Cross-origin request denied')
    n=int(self.headers.get('Content-Length','0'));require(0<n<=8192,'Invalid request size');d=json.loads(self.rfile.read(n));require(isinstance(d,dict),'Object required')
    with db() as c:
-    c.execute('BEGIN IMMEDIATE');bms_network.sweep(c,int(time.time()),audit)
+    c.execute('BEGIN IMMEDIATE');bms_network.sweep(c,int(time.time()),audit);bms_auth.prune(c)
    with db() as c:
-    c.execute('BEGIN IMMEDIATE');brand,path=scoped_path(urlparse(self.path).path);actor=scoped_actor(c,self.actor(c),brand);guard_brand(c,brand,path,d,actor);result=route(c,path,d,actor)
-   self.send(200,result)
+    c.execute('BEGIN IMMEDIATE');brand,path=scoped_path(urlparse(self.path).path)
+    if path.startswith('/api/auth/'):
+     require(brand=='BMS','Dedicated BMS authorization route required')
+     auth=self.headers.get('Authorization','');token=auth[7:] if auth.startswith('Bearer ') else ''
+     try:
+      result=bms_auth.handle(c,DB,path,d,self.client_address[0],token,OWNER);status=200
+     except bms_auth.AuthError as e:
+      # Rate limit counters persist even when authentication is denied.
+      result={'error':str(e)};status=400
+    else:
+     actor=scoped_actor(c,self.actor(c,brand),brand);guard_brand(c,brand,path,d,actor);result=route(c,path,d,actor);status=200
+   self.send(status,result)
   except (Problem,ValueError,sqlite3.IntegrityError) as e:self.send(400,{'error':str(e) if isinstance(e,Problem) else 'Invalid or duplicate data'})
   except Exception:self.send(500,{'error':'Server error'})
 if __name__=='__main__':
