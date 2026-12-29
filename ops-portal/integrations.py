@@ -1,5 +1,6 @@
 """Durable, explicitly enabled Close CRM bridge. No payment API and no automatic qualification."""
 import base64, hashlib, json, os, re, sqlite3, time
+import bms_network
 from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError, URLError
 from datetime import date
@@ -15,32 +16,47 @@ SENDER=RUNTIME.get('sender',{'BMS':'bms@example.invalid','QNP':'qnp@example.inva
 BRANDS={'BMS':'Bonita Multi-Services LLC','QNP':'Quick Notary Public LLC'}
 LEAD_FIELDS=mapping('lead_fields','external expiry availability stage service coverage credential')
 OPP_FIELDS=mapping('opp_fields','ref brand service coverage credential cost qa payment provider payout')
-PSTAGES=mapping('p_stages','applied active suspended')
+PSTAGES=mapping('p_stages','applied approved active suspended')
 JSTAGES=mapping('j_stages','request quoted paid offered assigned in_progress qa_complete payout_approved reconciled cancelled')
 RUNTIME_READY=all(RUNTIME.get(x) for x in ('sender','lead_fields','opp_fields','p_stages','j_stages','authorized_user'))
 class Review(Exception): pass
 class Retry(Exception): pass
 class NoRedirect(HTTPRedirectHandler):
  def redirect_request(self,*args,**kwargs):return None
+def bms_provider_stages():
+ # Separate BMS onboarding status, without rewriting the existing QNP/shared runtime map.
+ stages=dict(PSTAGES)
+ override=os.environ.get('OPS_BMS_APPROVED_STAGE','')
+ if override:
+  if re.fullmatch(r'stat_[A-Za-z0-9]+',override):stages['approved']=override
+  else:stages.pop('approved',None)
+ return stages
+def bms_mapping_ready():
+ return all(bms_provider_stages().get(k) for k in ('applied','approved','active','suspended'))
 def config():
- return {'crm':RUNTIME_READY and bool(os.environ.get('OPS_CLOSE_API_KEY')) and os.environ.get('OPS_CLOSE_SYNC')=='yes','email':os.environ.get('OPS_CLOSE_EMAIL')=='yes','sms':False}
+ crm=RUNTIME_READY and bool(os.environ.get('OPS_CLOSE_API_KEY')) and os.environ.get('OPS_CLOSE_SYNC')=='yes'
+ bms_crm=crm and bms_mapping_ready() and os.environ.get('OPS_BMS_CRM_SYNC')=='yes'
+ return {'crm':crm,'email':os.environ.get('OPS_CLOSE_EMAIL')=='yes','bms_crm':bms_crm,'bms_email':bms_crm and os.environ.get('OPS_CLOSE_EMAIL')=='yes' and os.environ.get('OPS_BMS_EXTERNAL_EMAIL')=='yes','sms':False}
 def init(c):
  c.executescript("""
  CREATE TABLE IF NOT EXISTS integration_events(id INTEGER PRIMARY KEY,event_key TEXT UNIQUE,kind TEXT NOT NULL,entity TEXT NOT NULL,recipient TEXT,job TEXT,state TEXT DEFAULT 'queued',attempts INTEGER DEFAULT 0,not_before INTEGER DEFAULT 0,remote_id TEXT,reason TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
  CREATE TABLE IF NOT EXISTS close_links(entity TEXT PRIMARY KEY,lead_id TEXT NOT NULL,opportunity_id TEXT);
+ CREATE TABLE IF NOT EXISTS close_identity_review(email TEXT PRIMARY KEY,entity TEXT NOT NULL,reason TEXT NOT NULL);
  """)
+ cols={r['name'] for r in c.execute('PRAGMA table_info(integration_events)')}
+ if 'offer_round' not in cols:c.execute('ALTER TABLE integration_events ADD COLUMN offer_round TEXT')
  # Existing real records are only backfilled to CRM; no historical mail is triggered.
  for entity in c.execute("SELECT id FROM providers UNION ALL SELECT id FROM jobs").fetchall():
   queue(c,'sync',entity[0],key='initial:'+entity[0])
  # If the process stopped during a request, the remote result is ambiguous.
  c.execute("UPDATE integration_events SET state='review',reason='Interrupted during processing; reconcile remote record before retry' WHERE state='processing'")
-def queue(c,kind,entity,recipient=None,job=None,key=None):
- c.execute('INSERT OR IGNORE INTO integration_events(event_key,kind,entity,recipient,job) VALUES(?,?,?,?,?)',(key or ':'.join([kind,entity,recipient or '',job or '']),kind,entity,recipient,job))
+def queue(c,kind,entity,recipient=None,job=None,key=None,offer_round=None):
+ c.execute('INSERT OR IGNORE INTO integration_events(event_key,kind,entity,recipient,job,offer_round) VALUES(?,?,?,?,?,?)',(key or ':'.join([kind,entity,recipient or '',job or '']),kind,entity,recipient,job,offer_round))
 def event(c,entity,action,actor,audit_id):
  p=c.execute('SELECT * FROM providers WHERE id=?',(entity,)).fetchone()
  j=c.execute('SELECT * FROM jobs WHERE id=?',(entity,)).fetchone()
  if p:
-  if action in ('applied','applied_unverified','approved','suspended','availability_updated','credential_reviewed','handbook_acknowledged'):
+  if action in ('applied','applied_unverified','approved','suspended','availability_updated','credential_reviewed','handbook_acknowledged','onboarding_completed'):
    queue(c,'sync',entity,key=f'audit:{audit_id}:sync')
   if action in ('applied','applied_unverified'):
    queue(c,'application',entity,entity,key='application:'+entity)
@@ -48,8 +64,8 @@ def event(c,entity,action,actor,audit_id):
  if j:
   queue(c,'sync',entity,key=f'audit:{audit_id}:sync')
   if action=='broadcast':
-   for o in c.execute("SELECT provider_id FROM job_offers WHERE job_id=? AND status='pending'",(entity,)).fetchall():
-    queue(c,'offer',entity,o[0],entity,key=f'offer:{audit_id}:{o[0]}')
+   for o in c.execute("SELECT provider_id,round_token FROM job_offers WHERE job_id=? AND status='pending'",(entity,)).fetchall():
+    queue(c,'offer',entity,o[0],entity,key=f'offer:{audit_id}:{o[0]}',offer_round=o[1])
   elif action=='offer' and j['provider_id']:queue(c,'offer',entity,j['provider_id'],entity,key=f'offer:{audit_id}:{j["provider_id"]}')
   elif action in ('broadcast_winner','accept') and j['provider_id']:queue(c,'winner',entity,j['provider_id'],entity,key=f'winner:{audit_id}')
   elif action=='broadcast_backup':queue(c,'backup',entity,actor,entity,key=f'backup:{audit_id}')
@@ -78,6 +94,17 @@ def search_contacts(email,call=api):
   cursor=r.get('cursor')
   if not cursor:return matches
  raise Review('Contact search is incomplete; no blind create')
+def search_named_leads(name,call=api):
+ query={'type':'and','queries':[{'type':'object_type','object_type':'lead'},{'type':'text','value':name}]}
+ cursor=None;matches=[]
+ for _ in range(10):
+  data={'query':query,'_fields':{'lead':['id','name']}}
+  if cursor:data['cursor']=cursor
+  result=call('POST','data/search/',data)
+  matches.extend(a for a in result.get('data',[]) if bms_network.normalize(a.get('name'))==bms_network.normalize(name))
+  cursor=result.get('cursor')
+  if not cursor:return matches
+ raise Review('Company lookup incomplete; reconcile before create')
 def cf(fields,values):return {'custom.'+fields[k]:v for k,v in values.items() if v is not None}
 def refval(record,field):return record.get('custom.'+field,record.get('custom',{}).get(field))
 def sync(c,entity,call=api):
@@ -85,6 +112,7 @@ def sync(c,entity,call=api):
  row=row or c.execute('SELECT * FROM jobs WHERE id=?',(entity,)).fetchone()
  if row is None:raise Review('Record missing')
  r=dict(row);leadname=r['company'] if isprovider else r['contact']
+ if c.execute('SELECT 1 FROM close_identity_review WHERE email=?',(r['email'],)).fetchone():raise Review('Identity has an unresolved remote write; reconcile before syncing any related record')
  link=c.execute('SELECT * FROM close_links WHERE entity=?',(entity,)).fetchone()
  if link:
   lead_id=link['lead_id']
@@ -94,26 +122,56 @@ def sync(c,entity,call=api):
   if len(ids)>1:raise Review('Multiple Close leads have exact contact email')
   if ids:lead_id=next(iter(ids))
   else:
-   created=call('POST','lead/',{'name':leadname,'contacts':[{'name':leadname,'emails':[{'email':r['email'],'type':'office'}],**({'phones':[{'phone':r['business_phone'],'type':'office'}]} if isprovider and r.get('business_phone') else {})}]},True);lead_id=created.get('id')
-   if not lead_id:raise Review('Create outcome lacks lead ID')
+   if isprovider and r['brand']=='BMS' and search_named_leads(leadname,call):raise Review('Matching business name exists under another contact; manual CRM reconciliation required')
+   phone=r.get('business_phone') if isprovider else r.get('intake_phone')
+   contactname=(r.get('contact_name') or leadname) if isprovider else leadname
+   # The durable marker is written before the remote POST. A process crash or uncertain response cannot trigger a second blind create.
+   c.execute('INSERT INTO close_identity_review VALUES(?,?,?)',(r['email'],entity,'Lead create in progress; reconcile before retry'));c.commit()
+   try:
+    created=call('POST','lead/',{'name':leadname,'contacts':[{'name':contactname,'emails':[{'email':r['email'],'type':'office'}],**({'phones':[{'phone':phone,'type':'office'}]} if phone else {})}]},True);lead_id=created.get('id')
+    if not lead_id:raise Review('Create outcome lacks lead ID')
+   except Retry:
+    # Adapter Retry means no write was accepted (429, auth rejection).
+    c.execute('DELETE FROM close_identity_review WHERE email=?',(r['email'],));c.commit();raise
+   except Exception:raise Review('Lead create outcome uncertain; exact-email reconciliation required')
+   c.execute('INSERT OR IGNORE INTO close_links(entity,lead_id) VALUES(?,?)',(entity,lead_id));c.execute('DELETE FROM close_identity_review WHERE email=?',(r['email'],));c.commit()
   c.execute('INSERT OR IGNORE INTO close_links(entity,lead_id) VALUES(?,?)',(entity,lead_id));c.commit()
  lead=call('GET','lead/'+lead_id+'/?_fields=id,contacts,opportunities,custom')
  if not any(str(e.get('email','')).lower()==r['email'].lower() for contact in lead.get('contacts',[]) for e in contact.get('emails',[])):raise Review('Linked lead contact no longer matches')
  old=[o for o in lead.get('opportunities',[]) if refval(o,OPP_FIELDS['ref'])==entity]
  if len(old)>1:raise Review('Duplicate portal reference in Close')
  if link and link['opportunity_id'] and (not old or old[0]['id']!=link['opportunity_id']):raise Review('Linked opportunity reference changed')
+ # BMS records must not touch another brand's lead or an unreconciled
+ # recruitment opportunity. Check BEFORE any remote lead or opportunity update.
+ if r['brand']=='BMS':
+  exact_contacts=[contact for contact in lead.get('contacts',[]) if any(str(e.get('email','')).lower()==r['email'].lower() for e in contact.get('emails',[]))]
+  if len(exact_contacts)!=1:raise Review('Multiple contact identities on linked lead; reconcile before sync')
+  if c.execute("SELECT 1 FROM providers WHERE email=? AND brand<>'BMS' UNION SELECT 1 FROM jobs WHERE email=? AND brand<>'BMS'",(r['email'],r['email'])).fetchone():
+   raise Review('Cross-brand portal identity; preserve existing records and reconcile manually')
+  for o in lead.get('opportunities',[]):
+   brand=refval(o,OPP_FIELDS['brand']);ref=refval(o,OPP_FIELDS['ref'])
+   if brand and brand!='BMS':raise Review('Cross-brand Close opportunity; no BMS mutation')
+   if ref==entity and brand!='BMS':raise Review('Portal reference lacks confirmed BMS brand')
+   # Earlier recruitment stages are not all in PSTAGES. Brand or network
+   # metadata alone indicates an existing candidate, even without a ref.
+   if not ref and (brand=='BMS' or refval(o,OPP_FIELDS['service']) or o.get('status_id') in set(PSTAGES.values())|set(JSTAGES.values())):
+    raise Review('Unlinked network opportunity requires manual reconciliation before sync')
  vals={'ref':entity,'brand':r['brand'],'service':r['service'],'coverage':r['state']+' '+r['zip']}
  if isprovider:
-  stage=r['status'];current=stage=='active' and r.get('expiry','')>=date.today().isoformat()
-  status=PSTAGES['active'] if current else PSTAGES['applied'] if stage=='applied' else PSTAGES['suspended']
-  vals['credential']='Verified' if current else 'Not reviewed' if stage=='applied' else 'Expired / blocked'
+  stage=r['status'];current=stage=='active' and bool(r.get('expiry')) and r['expiry']>=date.today().isoformat() and (r['brand']!='BMS' or bms_network.ready(r))
+  stages=bms_provider_stages() if r['brand']=='BMS' else PSTAGES
+  if stage=='approved' and 'approved' not in stages:raise Review('Approved/onboarding Close status mapping missing')
+  status=stages['active'] if current else stages['approved'] if stage=='approved' else stages['applied'] if stage=='applied' else stages['suspended']
+  vals['credential']='Verified' if current or stage=='approved' else 'Pending verification' if stage=='applied' else 'Expired / blocked'
   # Aggregate only same email's portal rows; declared coverage is labeled as such.
   rows=[dict(x) for x in c.execute('SELECT * FROM providers WHERE email=?',(r['email'],))]
-  valid=[x for x in rows if x['status']=='active' and x['expiry'] and x['expiry']>=date.today().isoformat()]
-  leadpatch=cf(LEAD_FIELDS,{'external':'; '.join(x['id'] for x in rows),'service':'; '.join(sorted({x['brand']+' '+x['service'] for x in valid})) or 'None verified','coverage':'; '.join(sorted({x['state']+' '+x['zip'] for x in valid})) or 'None verified','stage':'Active' if valid else 'Verification pending' if any(x['status']=='applied' for x in rows) else 'Suspended','availability':'Available' if any(x['available'] for x in valid) else 'Paused' if valid else 'Unknown','expiry':min((x['expiry'] for x in valid),default=None),'credential':'; '.join((x['id']+' verified '+x['expiry']+' '+(x.get('verification_source') or 'review source pending')+' '+(x.get('verified_at') or '')) if x in valid else (x['id']+' unverified: '+(x.get('credential_type') or 'not declared')+' '+(x.get('credential_authority') or '')+' '+(x.get('declared_expiry') or '')) for x in rows)})
+  valid=[x for x in rows if x['status']=='active' and x['expiry'] and x['expiry']>=date.today().isoformat() and (x['brand']!='BMS' or bms_network.ready(x))]
+  leadpatch=cf(LEAD_FIELDS,{'external':'; '.join(x['id'] for x in rows),'service':'; '.join(sorted({x['brand']+' '+x['service'] for x in valid})) or 'None verified','coverage':'; '.join(sorted({x['brand']+' '+x['state']+' '+x['zip'] for x in valid})) or 'None verified','stage':'Active' if valid else 'Agreement pending' if any(x['status']=='approved' for x in rows) else 'Verification pending' if any(x['status']=='applied' for x in rows) else 'Suspended','availability':'Available' if any(x['available'] for x in valid) else 'Paused' if valid else 'Unknown','expiry':min((x['expiry'] for x in valid),default=None),'credential':'; '.join((x['id']+' '+x['brand']+' verified '+x['expiry']+' '+(x.get('credential_type') or 'eligibility review')+' '+(x.get('credential_authority') or '')+' '+(x.get('verification_source') or 'review source pending')+' '+(x.get('verified_at') or '')) if x in valid else (x['id']+' '+x['brand']+' '+('reviewed; onboarding pending' if x['status']=='approved' else 'unverified / blocked')+': '+(x.get('credential_type') or 'not declared')+' '+(x.get('credential_authority') or '')+' '+(x.get('declared_expiry') or '')) for x in rows)})
   # Never overwrite preexisting unrelated portal metadata.
   prev=refval(lead,LEAD_FIELDS['external'])
   if prev and not set(str(prev).split('; ')).issubset({x['id'] for x in rows}):raise Review('Existing portal ID differs; reconcile CRM record')
+  # Clear stale dates when the last credential is no longer valid.
+  if not valid:leadpatch['custom.'+LEAD_FIELDS['expiry']]=None
   call('PUT','lead/'+lead_id+'/',leadpatch,True)
  else:
   status=JSTAGES.get(r['status'])
@@ -125,8 +183,15 @@ def sync(c,entity,call=api):
   # Existing same-category opportunities without a portal reference may be a duplicate.
   if any(not refval(o,OPP_FIELDS['ref']) and o.get('status_id') in set(PSTAGES.values())|set(JSTAGES.values()) and (not refval(o,OPP_FIELDS['service']) or refval(o,OPP_FIELDS['service'])==r['service']) for o in lead.get('opportunities',[])):raise Review('Existing unlinked opportunity may duplicate this record')
   patch['lead_id']=lead_id;patch['note']='Portal reference '+entity+' | '+r['brand']+' | '+r['service']
-  created=call('POST','opportunity/',patch,True);opp_id=created.get('id')
-  if not opp_id:raise Review('Opportunity create outcome lacks ID')
+  # Protect the identity across related jobs even when a remote opportunity result is lost.
+  c.execute('INSERT INTO close_identity_review VALUES(?,?,?)',(r['email'],entity,'Opportunity create in progress; reconcile portal reference'));c.commit()
+  try:
+   created=call('POST','opportunity/',patch,True);opp_id=created.get('id')
+   if not opp_id:raise Review('Opportunity create outcome lacks ID')
+  except Retry:
+   c.execute('DELETE FROM close_identity_review WHERE email=?',(r['email'],));c.commit();raise
+  except Exception:raise Review('Opportunity create outcome uncertain; reconcile portal reference before retry')
+  c.execute('UPDATE close_links SET opportunity_id=? WHERE entity=?',(opp_id,entity));c.execute('DELETE FROM close_identity_review WHERE email=?',(r['email'],));c.commit()
  c.execute('UPDATE close_links SET opportunity_id=? WHERE entity=?',(opp_id,entity));c.commit()
  return opp_id
 HANDBOOK="""Provider welcome guide
@@ -145,20 +210,26 @@ def notification(c,e,call=api):
  p=c.execute('SELECT * FROM providers WHERE id=?',(e['recipient'],)).fetchone()
  if not p:raise Review('Provider missing')
  p=dict(p);kind=e['kind']
+ if c.execute('SELECT 1 FROM close_identity_review WHERE email=?',(p['email'],)).fetchone():raise Review('Identity reconciliation pending; notification blocked')
  if kind=='application':
   if p['status']!='applied':return 'obsolete'
   if c.execute("SELECT 1 FROM integration_events e JOIN providers p ON p.id=e.recipient WHERE e.kind='application' AND e.id<>? AND e.state IN ('submitted','sent') AND p.email=? AND p.brand=? AND e.created_at>=datetime('now','-1 day')",(e['id'],p['email'],p['brand'])).fetchone():return 'obsolete'
   subject='Application received'
   body='Thank you for applying. We will review your business qualifications and coverage. No approval or assignment is guaranteed. Do not send sensitive identity, tax or payment data by email.'
+ elif kind=='credential_reminder':
+  if p['brand']!='BMS' or p['status'] not in ('approved','active') or not p['expiry'] or p['expiry']<date.today().isoformat() or not e['event_key'].endswith(':'+p['expiry']):return 'obsolete'
+  subject='Credential review due'
+  body='Your approved service credential review is due by '+p['expiry']+'. Please contact BMS through your secure workspace to arrange updated verification. Do not email identity documents, tax forms or payment details.'
  elif kind=='welcome':
-  if p['status']!='active' or p['expiry']<date.today().isoformat():return 'obsolete'
+  if p['status'] not in ('approved','active') or not p['expiry'] or p['expiry']<date.today().isoformat():return 'obsolete'
   subject='Welcome to our qualified service network'
-  body='Welcome. Your approved service is '+p['service']+' in '+p['state']+' '+p['zip']+'. Sign in using the separate securely delivered access code: '+URL+'/'+p['brand'].lower()+'/provider\n\n'+handbook(p['brand'])
+  body=('Welcome. Complete the current handbook and separately signed agreement acknowledgments before BMS dispatch activation. Your approved service is ' if p['brand']=='BMS' else 'Welcome. Your approved service is ')+p['service']+' in '+p['state']+' '+p['zip']+'. Sign in using the separate securely delivered access code: '+URL+'/'+p['brand'].lower()+'/provider\n\n'+handbook(p['brand'])
  else:
   j=c.execute('SELECT * FROM jobs WHERE id=?',(e['job'],)).fetchone()
   if not j or j['status'] not in ('offered','assigned'):return 'obsolete'
-  o=c.execute('SELECT status FROM job_offers WHERE job_id=? AND provider_id=?',(e['job'],p['id'])).fetchone()
-  if p['status']!='active' or not p['available'] or p['expiry']<date.today().isoformat():return 'obsolete'
+  o=c.execute('SELECT status,expires_at,round_token FROM job_offers WHERE job_id=? AND provider_id=?',(e['job'],p['id'])).fetchone()
+  if p['status']!='active' or not p['available'] or not p['expiry'] or p['expiry']<date.today().isoformat():return 'obsolete'
+  if p['brand']=='BMS' and (not bms_network.ready(p) or (kind=='offer' and (not o or not o['expires_at'] or o['expires_at']<=int(time.time()) or e.get('offer_round')!=o['round_token']))):return 'obsolete'
   if kind=='offer' and not ((o and o['status']=='pending') or (not o and j['provider_id']==p['id'] and j['status']=='offered')):return 'obsolete'
   if kind=='winner' and j['provider_id']!=p['id']:return 'obsolete'
   if kind=='backup' and (not o or o['status']!='backup'):return 'obsolete'
@@ -180,11 +251,12 @@ def notification(c,e,call=api):
  return response['id']
 def process_one(connect,mode,call=api,force=False):
  conf=config()
+ if force and call is api:raise Review('Forced isolated tests require an injected mock transport')
  if mode!='pilot' and not force:return False
  if not conf['crm'] and not force:return False
  with connect() as c:
   c.execute('BEGIN IMMEDIATE')
-  row=c.execute("SELECT * FROM integration_events e WHERE state='queued' AND not_before<=? AND (kind='sync' OR ?) AND NOT EXISTS (SELECT 1 FROM integration_events b WHERE b.entity=e.entity AND b.kind='sync' AND b.state='review') ORDER BY CASE WHEN kind='sync' THEN 0 ELSE 1 END,id LIMIT 1",(int(time.time()),int(conf['email'] or force))).fetchone()
+  row=c.execute("SELECT * FROM integration_events e WHERE state='queued' AND not_before<=? AND (? OR COALESCE((SELECT p.brand FROM providers p WHERE p.id=e.entity),(SELECT j.brand FROM jobs j WHERE j.id=e.entity),'')!='BMS') AND (kind='sync' OR (? AND (COALESCE((SELECT p.brand FROM providers p WHERE p.id=e.recipient),'')!='BMS' OR ?))) AND NOT EXISTS (SELECT 1 FROM integration_events b WHERE b.entity=e.entity AND b.kind='sync' AND b.state='review') ORDER BY CASE WHEN kind='sync' THEN 0 ELSE 1 END,id LIMIT 1",(int(time.time()),int(conf['bms_crm'] or force),int(conf['email'] or force),int(conf['bms_email'] or force))).fetchone()
   if not row:
    submitted=c.execute("SELECT * FROM integration_events WHERE state='submitted' AND not_before<=? ORDER BY id LIMIT 1",(int(time.time()),)).fetchone()
    if not submitted:return False
