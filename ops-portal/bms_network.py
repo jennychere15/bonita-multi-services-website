@@ -10,6 +10,10 @@ OFFER_SECONDS=2*60*60
 def enabled(mode):
     return mode=='sandbox' or os.environ.get('OPS_BMS_PUBLIC_INTAKE')=='yes'
 
+def enrollment_enabled(mode):
+    # Separate enrollment from customer intake. Never turn on the latter implicitly.
+    return mode=='sandbox' or os.environ.get('OPS_BMS_PUBLIC_ENROLLMENT')=='yes'
+
 def normalize(s):
     return ' '.join((s or '').split()).casefold()
 
@@ -25,6 +29,10 @@ def init(c):
         existing={r['name'] for r in c.execute('PRAGMA table_info('+table+')')}
         for field,kind in columns.items():
             if field not in existing:c.execute(f'ALTER TABLE {table} ADD COLUMN {field} {kind}')
+    c.execute('''CREATE TABLE IF NOT EXISTS bms_enrollment_review (
+        id TEXT PRIMARY KEY, identity_key TEXT NOT NULL UNIQUE, payload TEXT NOT NULL,
+        email_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    c.execute('CREATE INDEX IF NOT EXISTS bms_enrollment_age ON bms_enrollment_review(created_at)')
     c.execute('CREATE UNIQUE INDEX IF NOT EXISTS bms_intake_key ON jobs(brand,intake_key) WHERE intake_key IS NOT NULL')
     c.execute('CREATE TABLE IF NOT EXISTS bms_submission_keys(key TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, entity TEXT NOT NULL)')
 
@@ -47,6 +55,8 @@ def same_window_conflict(c,p,j):
     return any(normalize(r['requested'])==normalize(j['requested']) for r in rows)
 
 def sweep(c,now,audit):
+    # Minimize retention of unverified business-contact submissions.
+    c.execute("DELETE FROM bms_enrollment_review WHERE created_at < datetime('now','-30 days')")
     today=date.today().isoformat()
     # A provider expiring mid-assignment is blocked from new acceptances and flagged for staff review;
     # the system does not assign a second provider or create payment activity.
