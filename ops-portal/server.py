@@ -1,8 +1,9 @@
 """BMS/QNP closed-pilot operations portal. Evidence ledger only; no payment writes."""
-import os, json, sqlite3, secrets, hashlib, hmac, re, time, base64
+import os, json, sqlite3, secrets, hashlib, hmac, re, time, base64, threading, shutil, tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from datetime import date
+from contextlib import closing
+from datetime import date, datetime, timezone
 from urllib.parse import urlparse
 
 BASE=Path(__file__).parent
@@ -52,6 +53,56 @@ def init():
   else:
    if MODE=='pilot':require(c.execute('SELECT (SELECT COUNT(*) FROM providers)+(SELECT COUNT(*) FROM jobs)').fetchone()[0]==0,'Pilot must start with a new empty database')
    c.execute('INSERT INTO environment_binding VALUES(1,?,?,?)',expected)
+BACKUP_STATUS='not_run'
+BACKUP_LOCK=threading.Lock()
+def backup_verify():
+ """Create a consistent SQLite snapshot, restore-check a temporary copy, rotate 7 daily slots."""
+ global BACKUP_STATUS
+ with BACKUP_LOCK:
+  directory=Path(DB).parent/'backups';directory.mkdir(mode=0o700,exist_ok=True)
+  target=directory/('day-'+str(datetime.now(timezone.utc).weekday())+'.sqlite3')
+  fd,tmp=tempfile.mkstemp(prefix='.snapshot-',dir=directory);os.close(fd)
+  restore=None
+  try:
+   require(shutil.disk_usage(directory).free>max(Path(DB).stat().st_size*3,5*1024*1024),'Insufficient backup disk space')
+   with closing(db()) as src, closing(sqlite3.connect(tmp)) as dest:
+    src.backup(dest)
+   fd,restore=tempfile.mkstemp(prefix='.restore-check-',dir=directory);os.close(fd)
+   shutil.copyfile(tmp,restore)
+   with closing(sqlite3.connect(restore)) as c:
+    require(c.execute('PRAGMA integrity_check').fetchone()[0]=='ok','Backup integrity check failed')
+    require(tuple(c.execute('SELECT mode,bms,qnp FROM environment_binding WHERE id=1').fetchone())==(MODE,MERCHANTS['BMS'],MERCHANTS['QNP']),'Backup environment mismatch')
+    c.execute('SELECT COUNT(*) FROM jobs').fetchone();c.execute('SELECT COUNT(*) FROM providers').fetchone()
+   os.replace(tmp,target);BACKUP_STATUS='verified';return target
+  except Exception:
+   BACKUP_STATUS='failed';raise
+  finally:
+   for path in (tmp,restore):
+    if path and os.path.exists(path):os.unlink(path)
+def backup_daemon():
+ while True:
+  time.sleep(12*60*60)
+  try:backup_verify();print('Daily snapshot restore-check verified',flush=True)
+  except Exception:print('Snapshot verification failed; review disk and backup status',flush=True)
+
+# Failed bearer-authentication limiter. Bounded per immediate connection peer;
+# hosting-edge identity and comprehensive abuse protection require separate review.
+AUTH_FAILURES={}
+AUTH_LOCK=threading.Lock()
+def auth_limited(peer):
+ now=time.monotonic()
+ with AUTH_LOCK:
+  count,until=AUTH_FAILURES.get(peer,(0,0))
+  if until<=now:AUTH_FAILURES.pop(peer,None);return False
+  return count>=20
+def auth_failed(peer):
+ now=time.monotonic()
+ with AUTH_LOCK:
+  count,until=AUTH_FAILURES.get(peer,(0,now+60))
+  if until<=now:count,until=0,now+60
+  if len(AUTH_FAILURES)>=1024 and peer not in AUTH_FAILURES:AUTH_FAILURES.pop(next(iter(AUTH_FAILURES)))
+  AUTH_FAILURES[peer]=(count+1,until)
+
 def financial(c,j,kind,ref,amount,actor):
  c.execute('INSERT INTO financial_events(job_id,kind,brand,reference,amount,actor) VALUES(?,?,?,?,?,?)',(j['id'],kind,j['brand'],ref,amount,actor))
 def audit(c,e,a,actor): c.execute('INSERT INTO audit(entity,action,actor) VALUES(?,?,?)',(e,a,actor))
@@ -143,22 +194,26 @@ class Handler(BaseHTTPRequestHandler):
  def actor(self,c):
   auth=self.headers.get('Authorization','')
   if not auth.startswith('Bearer '):return 'public'
+  peer=self.client_address[0]
+  if auth_limited(peer):return 'public'
   t=auth[7:]
+  if len(t)>256:auth_failed(peer);return 'public'
   if ADMIN and hmac.compare_digest(t,ADMIN):return 'staff'
   if OWNER and hmac.compare_digest(t,OWNER):return 'owner'
   p=c.execute("SELECT id FROM providers WHERE token_hash=? AND status='active' AND token_expires>?",(tokenhash(t),int(time.time()))).fetchone()
-  return p['id'] if p else 'public'
+  if p:return p['id']
+  auth_failed(peer);return 'public'
  def send(self,status,body,ctype='application/json'):
   if isinstance(body,dict):body=json.dumps(body)
   if isinstance(body,str):body=body.encode()
   self.send_response(status);self.send_header('Content-Type',ctype if ctype.startswith('image/') else ctype+'; charset=utf-8');self.send_header('Content-Length',str(len(body)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");self.end_headers();self.wfile.write(body)
  def do_GET(self):
   path=urlparse(self.path).path
-  if path in ('/','/app.js','/style.css'):
-   f={'/':'index.html','/app.js':'app.js','/style.css':'style.css'}[path];return self.send(200,(BASE/f).read_text(),{'/':'text/html','/app.js':'text/javascript','/style.css':'text/css'}[path])
+  if path in ('/','/workspace','/provider','/app.js','/style.css'):
+   f={'/':'welcome.html','/workspace':'index.html','/provider':'index.html','/app.js':'app.js','/style.css':'style.css'}[path];return self.send(200,(BASE/f).read_text(),{'/app.js':'text/javascript','/style.css':'text/css'}.get(path,'text/html'))
   if path in ('/bms-logo.jpg','/qnp-logo.jpg'):
    return self.send(200,base64.b64decode((BASE/(path[1:-4]+'.b64')).read_text()),'image/jpeg')
-  if path=='/health':return self.send(200,{'status':'ok','mode':MODE})
+  if path=='/health':return self.send(200,{'status':'ok','mode':MODE,'snapshot_restore_check':BACKUP_STATUS})
   if path=='/api/options':return self.send(200,{'services':SERVICES,'states':sorted(STATES),'mode':MODE})
   with db() as c:
    actor=self.actor(c)
@@ -185,4 +240,9 @@ if __name__=='__main__':
   require(os.environ.get('OPS_PILOT_APPROVED')=='yes','Closed pilot deployment must be explicitly approved')
   require(os.environ.get('OPS_EXTERNAL_TLS')=='yes','Pilot requires HTTPS at the hosting edge')
  os.umask(0o077)
- init();ThreadingHTTPServer(('0.0.0.0' if MODE=='pilot' else '127.0.0.1',int(os.environ.get('PORT','8080'))),Handler).serve_forever()
+ init()
+ if MODE=='pilot':
+  try:backup_verify();print('Startup snapshot restore-check verified',flush=True)
+  except Exception:print('Snapshot verification failed; review disk and backup status',flush=True)
+  threading.Thread(target=backup_daemon,daemon=True).start()
+ ThreadingHTTPServer(('0.0.0.0' if MODE=='pilot' else '127.0.0.1',int(os.environ.get('PORT','8080'))),Handler).serve_forever()
