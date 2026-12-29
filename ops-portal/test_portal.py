@@ -4,6 +4,13 @@ import server
 from datetime import date,timedelta
 class Flow(unittest.TestCase):
  def setUp(self):
+  # Build tests must never inherit the real deployment's MFA configuration.
+  saved={k:os.environ.pop(k,None) for k in ('OPS_BMS_MFA_SETUP','OPS_BMS_OWNER_EMAIL')}
+  def restore():
+   for k,v in saved.items():
+    if v is None:os.environ.pop(k,None)
+    else:os.environ[k]=v
+  self.addCleanup(restore)
   self.tmp=tempfile.TemporaryDirectory();server.DB=str(Path(self.tmp.name)/'test.sqlite3');server.ADMIN='test-only-'+('x'*32);server.OWNER='owner-test-'+('y'*32);server.MODE='sandbox';server.MERCHANTS={'BMS':'acct_testBMS','QNP':'acct_testQNP'};server.init()
   self.http=server.ThreadingHTTPServer(('127.0.0.1',0),server.Handler);self.thread=threading.Thread(target=self.http.serve_forever,daemon=True);self.thread.start();self.base='http://127.0.0.1:'+str(self.http.server_port)
  def tearDown(self):self.http.shutdown();self.http.server_close();self.tmp.cleanup()
