@@ -70,6 +70,49 @@ class Flow(unittest.TestCase):
   act('reassign',provider_id=backup,reference='withdrawal',settled=True,no_dispute=True,backup_confirmed=True)
   self.assertEqual(self.req('/api/staff',token=server.ADMIN)['jobs'][0]['provider_id'],backup)
   act('start')
+ def test_integration_queue_and_idempotent_sync(self):
+  import integrations
+  from unittest.mock import patch
+  base=dict(brand='QNP',service='Mobile notary',state='TN',zip='37201',consent=True,company='Fictional Provider',email='provider@example.invalid',credential_type='Notary commission',credential_authority='Fictional test authority',business_phone='555-010-0123')
+  pid=self.req('/api/apply',base)['id']
+  self.assertEqual(self.req('/api/staff',token=server.ADMIN)['integrations']['counts']['queued'],2)
+  calls=[];lead={'id':'lead_fake','contacts':[{'emails':[{'email':base['email']}]}],'opportunities':[]}
+  def fake(method,path,payload=None,mutating=False):
+   calls.append((method,path,payload))
+   if path=='data/search/':return {'data':[],'cursor':None}
+   if method=='POST' and path=='lead/':return {'id':'lead_fake'}
+   if method=='GET' and path.startswith('lead/'):return lead
+   if method=='PUT' and path.startswith('lead/'):lead.update(payload);return lead
+   if method=='POST' and path=='opportunity/':
+    o={'id':'oppo_fake',**payload};lead['opportunities'].append(o);return o
+   if method=='PUT' and path.startswith('opportunity/'):lead['opportunities'][0].update(payload);return lead['opportunities'][0]
+   if method=='POST' and path=='activity/email/':return {'id':'acti_fake','status':'outbox'}
+   if method=='GET' and path.startswith('activity/email/'):return {'status':'sent'}
+   raise AssertionError((method,path))
+  self.assertFalse(integrations.process_one(server.db,'sandbox',fake))
+  self.assertTrue(integrations.process_one(server.db,'sandbox',fake,force=True))
+  self.assertEqual(self.req('/api/staff',token=server.ADMIN)['integrations']['counts']['synced'],1)
+  with patch.dict(os.environ,{'OPS_CLOSE_QNP_EMAIL_ACCOUNT_ID':'emailacct_mock'}):
+   self.assertTrue(integrations.process_one(server.db,'sandbox',fake,force=True))
+   self.assertTrue(integrations.process_one(server.db,'sandbox',fake,force=True))
+  self.assertEqual(self.req('/api/staff',token=server.ADMIN)['integrations']['counts']['sent'],1)
+  with server.db() as c:integrations.queue(c,'sync',pid,key='retry-test')
+  integrations.process_one(server.db,'sandbox',fake,force=True)
+  self.assertEqual(sum(1 for a,b,_ in calls if a=='POST' and b=='lead/'),1)
+  self.assertEqual(sum(1 for a,b,_ in calls if a=='POST' and b=='opportunity/'),1)
+  self.assertEqual(sum(1 for a,b,_ in calls if a=='POST' and b=='activity/email/'),1)
+  self.assertTrue(any(a=='PUT' and b.startswith('opportunity/') for a,b,_ in calls))
+ def test_credential_review_and_handbook(self):
+  base=dict(brand='QNP',service='Mobile notary',state='TN',zip='37201',consent=True,company='Fictional Provider',email='provider@example.invalid',credential_type='Notary commission',credential_authority='Test agency')
+  pid=self.req('/api/apply',base)['id']
+  self.req('/api/provider/credential-review',dict(id=pid,source='https://example.invalid/registry',reference='Synthetic review',reviewed=True),expected=400)
+  self.req('/api/provider/credential-review',dict(id=pid,source='https://example.invalid/registry',reference='Synthetic review',reviewed=True),server.ADMIN)
+  data=dict(id=pid,credentials=True,agreement=True,insurance=True,payout_ready=True,owner_approved=True,expiry=(date.today()+timedelta(days=365)).isoformat(),reference='Synthetic review',rate=10000)
+  t=self.req('/api/provider/approve',data,server.OWNER)['provider_token']
+  self.assertIn('Provider welcome guide',self.req('/api/provider',token=t)['handbook'])
+  self.req('/api/provider/handbook',{'acknowledged':True},t)
+  self.assertTrue(self.req('/api/provider',token=t)['provider']['handbook_ack'])
+  self.assertIn('welcome',[x['kind'] for x in self.req('/api/staff',token=server.ADMIN)['integrations']['recent']])
  def test_public_application(self):
   server.MODE='pilot'
   base=dict(brand='BMS',service='Bookkeeping',state='IL',zip='60601',consent=True,company='Fictional',email='f@example.invalid')
