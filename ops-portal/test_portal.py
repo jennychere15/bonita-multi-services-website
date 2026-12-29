@@ -13,7 +13,8 @@ class Flow(unittest.TestCase):
   r=urllib.request.Request(self.base+path,headers=h,data=json.dumps(data).encode() if data is not None else None)
   try:
    with urllib.request.urlopen(r) as x:code=x.status;body=json.load(x)
-  except urllib.error.HTTPError as e:code=e.code;body=json.load(e)
+  except urllib.error.HTTPError as e:
+   with e:code=e.code;body=json.load(e)
   self.assertEqual(code,expected,body);return body
  def test_end_to_end(self):
   base=dict(brand='QNP',service='Mobile notary',state='TN',zip='37201',consent=True)
@@ -115,7 +116,10 @@ class Flow(unittest.TestCase):
   self.assertIn('welcome',[x['kind'] for x in self.req('/api/staff',token=server.ADMIN)['integrations']['recent']])
  def test_public_application(self):
   server.MODE='pilot'
-  base=dict(brand='BMS',service='Bookkeeping',state='IL',zip='60601',consent=True,company='Fictional',email='f@example.invalid')
+  from unittest.mock import patch
+  self.addCleanup(setattr,server,'MODE','sandbox')
+  ctx=patch.dict(os.environ,{'OPS_BMS_PUBLIC_INTAKE':'yes'});ctx.start();self.addCleanup(ctx.stop)
+  base=dict(brand='BMS',service='Bookkeeping',state='IL',zip='60601',consent=True,company='Fictional',email='f@example.invalid',contact_name='Fictional Contact',business_phone='555-010-0123')
   r=self.req('/api/public-apply',base);self.assertNotIn('id',r)
   self.req('/api/public-apply',base)
   self.assertEqual(len(self.req('/api/staff',token=server.ADMIN)['providers']),1)
@@ -131,8 +135,8 @@ class Flow(unittest.TestCase):
   with urllib.request.urlopen(self.base+'/workspace') as r:self.assertIn('Staff sign in',r.read().decode())
   with urllib.request.urlopen(self.base+'/provider') as r:self.assertIn('Provider sign in',r.read().decode())
  def test_brand_scoping(self):
-  b=dict(brand='BMS',service='Bookkeeping',state='IL',zip='60601',consent=True,company='Fictional BMS',email='bms@example.invalid')
-  q=dict(b,brand='QNP',service='Mobile notary',company='Fictional QNP',email='qnp@example.invalid')
+  b=dict(brand='BMS',service='Bookkeeping',state='IL',zip='60601',consent=True,company='Fictional BMS',email='bms@example.invalid',contact_name='Fictional Contact',business_phone='555-010-0123')
+  q=dict(b,brand='QNP',service='Mobile notary',company='Fictional QNP',email='qnp@example.invalid');q.pop('contact_name')
   self.req('/bms/api/public-apply',q,expected=400)
   self.req('/bms/api/public-apply',b)
   self.req('/qnp/api/public-apply',q)
@@ -164,7 +168,8 @@ class Flow(unittest.TestCase):
   pid=self.req('/api/apply',base)['id']
   path=server.backup_verify()
   self.assertEqual(server.BACKUP_STATUS,'verified')
-  with sqlite3.connect(path) as c:self.assertEqual(c.execute('SELECT id FROM providers').fetchone()[0],pid)
+  from contextlib import closing
+  with closing(sqlite3.connect(path)) as c:self.assertEqual(c.execute('SELECT id FROM providers').fetchone()[0],pid)
   self.assertEqual(self.req('/health')['snapshot_restore_check'],'verified')
  def test_failed_auth_limiter(self):
   server.AUTH_FAILURES.clear()
