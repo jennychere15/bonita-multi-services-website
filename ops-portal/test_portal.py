@@ -118,11 +118,12 @@ class Flow(unittest.TestCase):
   server.MODE='pilot'
   from unittest.mock import patch
   self.addCleanup(setattr,server,'MODE','sandbox')
-  ctx=patch.dict(os.environ,{'OPS_BMS_PUBLIC_INTAKE':'yes'});ctx.start();self.addCleanup(ctx.stop)
+  ctx=patch.dict(os.environ,{'OPS_BMS_PUBLIC_ENROLLMENT':'yes','OPS_BMS_PUBLIC_INTAKE':'no'});ctx.start();self.addCleanup(ctx.stop)
   base=dict(brand='BMS',service='Bookkeeping',state='IL',zip='60601',consent=True,company='Fictional',email='f@example.invalid',contact_name='Fictional Contact',business_phone='555-010-0123')
   r=self.req('/api/public-apply',base);self.assertNotIn('id',r)
   self.req('/api/public-apply',base)
-  self.assertEqual(len(self.req('/api/staff',token=server.ADMIN)['providers']),1)
+  self.assertEqual(len(self.req('/api/staff',token=server.ADMIN)['providers']),0)
+  self.assertEqual(len(self.req('/bms/api/staff',token=server.OWNER)['enrollment_review']),1)
   self.req('/api/public-apply',dict(base,credential='secret'),expected=400)
   self.req('/api/request',base,expected=400)
   server.MODE='sandbox'
