@@ -48,6 +48,37 @@ class Flow(unittest.TestCase):
   action('record_payout',auth=server.OWNER,reference='fictional-payout',amount=10000,brand='QNP',actual_remittance=True,no_dispute=True,settled=True)
   action('record_payout',400,auth=server.OWNER,reference='fictional-payout',amount=10000,brand='QNP',actual_remittance=True,no_dispute=True,settled=True)
   s=self.req('/api/staff',token=server.ADMIN);self.assertEqual(s['jobs'][0]['status'],'reconciled');self.assertNotIn('token_hash',s['providers'][0]);self.assertEqual(s['jobs'][0]['payment']-s['jobs'][0]['cost']-s['jobs'][0]['fees'],14000)
+ def test_broadcast_first_accept_and_backup(self):
+  from concurrent.futures import ThreadPoolExecutor
+  base=dict(brand='QNP',service='Mobile notary',state='TN',zip='37201',consent=True)
+  ids=[];tokens=[]
+  for i in range(3):
+   pid=self.req('/api/apply',dict(base,company='Fictional '+str(i),email=f'p{i}@example.invalid'))['id'];ids.append(pid)
+   tokens.append(self.req('/api/provider/approve',dict(id=pid,credentials=True,agreement=True,insurance=True,payout_ready=True,owner_approved=True,expiry=(date.today()+timedelta(days=365)).isoformat(),reference='test-review',rate=10000),server.OWNER)['provider_token'])
+  self.req('/api/provider/availability',{'available':False},tokens[2])
+  jid=self.req('/api/request',dict(base,contact='Fictional Customer',email='customer@example.invalid',requested='2030-01-03 ET',scope='Fictional appointment'))['id']
+  def act(action,**v):return self.req('/api/job',dict(id=jid,action=action,**v),server.ADMIN)
+  act('quote',quote=20000,cost=10000,fees=1000,customer_agreed=True,lawful_scope=True)
+  act('verify_payment',reference='fictional-broadcast-payment',amount=20000,brand='QNP',settled=True,no_dispute=True,merchant_account='acct_testQNP')
+  self.assertEqual(act('broadcast')['offer_count'],2)
+  self.assertEqual(self.req('/api/provider',token=tokens[2])['offers'],[])
+  with ThreadPoolExecutor(max_workers=2) as ex:
+   results=list(ex.map(lambda t:self.req('/api/provider/respond',dict(id=jid,action='accept'),t)['status'],tokens[:2]))
+  self.assertCountEqual(results,['winner','backup'])
+  roster=self.req('/api/staff',token=server.ADMIN);self.assertEqual(len([o for o in roster['job_offers'] if o['status']=='winner']),1)
+  backup=ids[results.index('backup')]
+  act('reassign',provider_id=backup,reference='withdrawal',settled=True,no_dispute=True,backup_confirmed=True)
+  self.assertEqual(self.req('/api/staff',token=server.ADMIN)['jobs'][0]['provider_id'],backup)
+  act('start')
+ def test_public_application(self):
+  server.MODE='pilot'
+  base=dict(brand='BMS',service='Bookkeeping',state='IL',zip='60601',consent=True,company='Fictional',email='f@example.invalid')
+  r=self.req('/api/public-apply',base);self.assertNotIn('id',r)
+  self.req('/api/public-apply',base)
+  self.assertEqual(len(self.req('/api/staff',token=server.ADMIN)['providers']),1)
+  self.req('/api/public-apply',dict(base,credential='secret'),expected=400)
+  self.req('/api/request',base,expected=400)
+  server.MODE='sandbox'
  def test_branded_assets(self):
   for name in ('bms-logo','qnp-logo'):
    with urllib.request.urlopen(self.base+'/'+name+'.jpg') as r:
