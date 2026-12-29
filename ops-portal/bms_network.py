@@ -33,6 +33,13 @@ def init(c):
         id TEXT PRIMARY KEY, identity_key TEXT NOT NULL UNIQUE, payload TEXT NOT NULL,
         email_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
     c.execute('CREATE INDEX IF NOT EXISTS bms_enrollment_age ON bms_enrollment_review(created_at)')
+    c.execute('''CREATE TABLE IF NOT EXISTS bms_customer_review (
+        id TEXT PRIMARY KEY, identity_key TEXT NOT NULL UNIQUE, payload TEXT NOT NULL,
+        email_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    c.execute('CREATE INDEX IF NOT EXISTS bms_customer_age ON bms_customer_review(created_at)')
+    c.execute('''CREATE TABLE IF NOT EXISTS bms_customer_submissions (
+        submission_key TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, entity TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
     c.execute('CREATE UNIQUE INDEX IF NOT EXISTS bms_intake_key ON jobs(brand,intake_key) WHERE intake_key IS NOT NULL')
     c.execute('CREATE TABLE IF NOT EXISTS bms_submission_keys(key TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, entity TEXT NOT NULL)')
 
@@ -57,6 +64,8 @@ def same_window_conflict(c,p,j):
 def sweep(c,now,audit):
     # Minimize retention of unverified business-contact submissions.
     c.execute("DELETE FROM bms_enrollment_review WHERE created_at < datetime('now','-30 days')")
+    c.execute("DELETE FROM bms_customer_review WHERE created_at < datetime('now','-30 days')")
+    c.execute("DELETE FROM bms_customer_submissions WHERE created_at < datetime('now','-30 days')")
     today=date.today().isoformat()
     # A provider expiring mid-assignment is blocked from new acceptances and flagged for staff review;
     # the system does not assign a second provider or create payment activity.
