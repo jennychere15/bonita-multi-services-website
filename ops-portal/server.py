@@ -113,8 +113,46 @@ def audit(c,e,a,actor):
  row=c.execute('INSERT INTO audit(entity,action,actor) VALUES(?,?,?)',(e,a,actor));integrations.event(c,e,a,actor,row.lastrowid)
 def read(c,table,id):
  row=c.execute(f'SELECT * FROM {table} WHERE id=?',(id,)).fetchone();require(row is not None,'Not found');return dict(row)
+def scoped_path(path):
+ parts=path.strip('/').split('/')
+ brand=parts[0].upper() if parts[0] in ('bms','qnp') else None
+ return brand,('/'+'/'.join(parts[1:]) if brand else path)
+def scoped_actor(c,actor,brand):
+ if brand and actor.startswith('PR-') and read(c,'providers',actor)['brand']!=brand:return 'public'
+ return actor
+def guard_brand(c,brand,path,d,actor):
+ if not brand:return
+ if actor=='public' and path not in ('/api/public-apply','/api/apply','/api/request'):raise Problem('Access denied')
+ if path in ('/api/apply','/api/public-apply','/api/request'):
+  require(d.get('brand')==brand,'This portal accepts only its own company records')
+ elif path=='/api/job' or path=='/api/provider/respond':
+  require(read(c,'jobs',clean(d,'id'))['brand']==brand,'Job belongs to another company')
+ elif path in ('/api/provider/credential-review','/api/provider/approve','/api/provider/renew','/api/provider/suspend'):
+  require(read(c,'providers',clean(d,'id'))['brand']==brand,'Provider belongs to another company')
+def brand_page(path,brand):
+ name=integrations.BRANDS[brand]; slug=brand.lower(); home='https://'+('bonitamultiservices.com' if brand=='BMS' else 'quicknotarypublic.com')
+ desc='Business, administrative and professional support' if brand=='BMS' else 'Notary, apostille and document services'
+ if path=='/':
+  return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{name} | Service network</title><link rel="stylesheet" href="/style.css"></head><body class="welcome {slug}"><header class="welcome-header"><div class="welcome-bar"><a class="single-logo" href="{home}/"><img src="/{slug}-logo.jpg" alt="{name}"></a><a class="sign-link" href="/{slug}/workspace">Staff sign in →</a></div></header><main class="welcome-main"><section class="welcome-hero"><div class="hero-copy"><h1>{desc}</h1><p>Request assistance or join our nationwide independent provider network. Service availability and qualifications are confirmed before booking.</p><a class="welcome-button hero-action" href="{home}/contact.html">Request a service →</a></div></section><section class="route-card single-card"><h2>Join our provider network</h2><p>Tell us about your qualifications, business and service area.</p><a class="welcome-button" href="/{slug}/enroll">Start application →</a><a class="text-link" href="/{slug}/provider">Already approved? Provider sign in →</a></section></main><footer><strong>{name}</strong><span><a href="{home}/contact.html">Contact us</a></span></footer></body></html>"""
+ html=(BASE/'index.html').read_text()
+ other='qnp' if slug=='bms' else 'bms'
+ html=re.sub(r'<div class="logo"><img src="/'+other+r'-logo.jpg"[^>]*></div>','',html)
+ html=html.replace('BMS &amp; QNP | Operations center',name+' | Operations center').replace('Bonita Multi-Services · Quick Notary Public',name).replace('BMS &amp; QNP',name).replace('Bonita Multi-Services LLC</strong> · <strong>Quick Notary Public LLC',name).replace('for BMS and QNP','for '+name).replace('href="/"','href="/'+slug+'/"').replace('class="private-area"','class="private-area '+slug+'"')
+ # The legacy fallback links are hidden in branded pages rather than advertising the other company.
+ html=re.sub(r'<a href="https://'+('quicknotarypublic.com' if brand=='BMS' else 'bonitamultiservices.com')+r'/[^"]*">[^<]*</a>','',html)
+ if brand=='QNP':html=html.replace('https://bonitamultiservices.com/privacy.html','https://quicknotarypublic.com/contact.html').replace('Privacy information','Contact us about privacy')
+ return html
 def public_provider(p):
- return {k:v for k,v in p.items() if k not in ('token_hash','token_expires')}
+ result={k:v for k,v in p.items() if k not in ('token_hash','token_expires')}
+ regulated={'Mobile notary','Remote online notary','Loan signing','Tax preparation','Wedding officiant'}
+ flags=[]
+ if p['service'] in regulated and not all(p.get(k) for k in ('credential_type','credential_authority','declared_expiry')):flags.append('Credential information incomplete')
+ if p.get('declared_expiry') and p['declared_expiry']<date.today().isoformat():flags.append('Declared credential expired')
+ if not p.get('business_phone'):flags.append('Business phone missing')
+ if not p.get('verified_at'):flags.append('Issuing authority review pending')
+ if p.get('expiry') and p['expiry']<date.today().isoformat():flags.append('Approval expired')
+ result['screening_flags']=flags
+ return result
 def valid_email(d):
  v=clean(d,'email').lower();require(re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',v),'Invalid email');return v
 def coverage(d):
@@ -196,6 +234,7 @@ def route(c,path,d,actor):
   require(actor=='owner','Owner approval required');p=read(c,'providers',clean(d,'id'));require(p['status']=='applied','Already reviewed');require(all(d.get(x) is True for x in ('credentials','agreement','insurance','payout_ready','owner_approved')),'All review gates required')
   if MODE=='pilot':require(p['verification_source'] and p['verified_at'],'Record official credential review evidence before approval')
   expiry=clean(d,'expiry',10);require(date.fromisoformat(expiry)>=date.today(),'Credential expiry must be current')
+  if MODE=='pilot' and p.get('declared_expiry'):require(expiry<=p['declared_expiry'],'Review expiry cannot exceed declared credential expiration')
   ref=clean(d,'reference');rate=cents(d,'rate');t=secrets.token_urlsafe(32)
   c.execute("UPDATE providers SET status='active',expiry=?,rate=?,approved_ref=?,token_hash=?,token_expires=? WHERE id=?",(expiry,rate,ref,tokenhash(t),int(time.time())+7*86400,p['id']));audit(c,p['id'],'approved',actor);return {'id':p['id'],'provider_token':t,'message':'One-time shown access token, expires in 7 days; deliver securely only to the approved provider.'}
  if path=='/api/provider/renew':
@@ -283,26 +322,30 @@ class Handler(BaseHTTPRequestHandler):
   if isinstance(body,str):body=body.encode()
   self.send_response(status);self.send_header('Content-Type',ctype if ctype.startswith('image/') else ctype+'; charset=utf-8');self.send_header('Content-Length',str(len(body)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");self.end_headers();self.wfile.write(body)
  def do_GET(self):
-  path=urlparse(self.path).path
+  brand,path=scoped_path(urlparse(self.path).path)
+  if brand and path in ('/','/workspace','/provider','/enroll'):return self.send(200,brand_page(path,brand),'text/html')
   if path in ('/','/workspace','/provider','/enroll','/app.js','/style.css'):
    f={'/':'welcome.html','/workspace':'index.html','/provider':'index.html','/enroll':'index.html','/app.js':'app.js','/style.css':'style.css'}[path];return self.send(200,(BASE/f).read_text(),{'/app.js':'text/javascript','/style.css':'text/css'}.get(path,'text/html'))
   if path in ('/bms-logo.jpg','/qnp-logo.jpg'):
    return self.send(200,base64.b64decode((BASE/(path[1:-4]+'.b64')).read_text()),'image/jpeg')
   if path=='/health':return self.send(200,{'status':'ok','mode':MODE,'snapshot_restore_check':BACKUP_STATUS})
-  if path=='/api/options':return self.send(200,{'services':SERVICES,'states':sorted(STATES),'mode':MODE})
+  if path=='/api/options':return self.send(200,{'services':({brand:SERVICES[brand]} if brand else SERVICES),'states':sorted(STATES),'mode':MODE})
   with db() as c:
-   actor=self.actor(c)
+   actor=scoped_actor(c,self.actor(c),brand)
    if path=='/api/staff' and actor in ('staff','owner'):
-    return self.send(200,{'role':actor,'providers':[public_provider(dict(x)) for x in c.execute('SELECT * FROM providers')],'jobs':[dict(x) for x in c.execute('SELECT * FROM jobs')],'job_offers':[dict(x) for x in c.execute('SELECT * FROM job_offers ORDER BY responded_at,id')],'financial_events':[dict(x) for x in c.execute('SELECT * FROM financial_events ORDER BY id DESC LIMIT 100')],'audit':[dict(x) for x in c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 100')],'integrations':integrations.summary(c)})
+    providers=[public_provider(dict(x)) for x in c.execute('SELECT * FROM providers WHERE (? IS NULL OR brand=?)',(brand,brand))]
+    jobs=[dict(x) for x in c.execute('SELECT * FROM jobs WHERE (? IS NULL OR brand=?)',(brand,brand))]
+    ids={x['id'] for x in providers+jobs};jobids={x['id'] for x in jobs}
+    return self.send(200,{'role':actor,'brand':brand,'providers':providers,'jobs':jobs,'job_offers':[dict(x) for x in c.execute('SELECT * FROM job_offers ORDER BY responded_at,id') if x['job_id'] in jobids],'financial_events':[dict(x) for x in c.execute('SELECT * FROM financial_events WHERE (? IS NULL OR brand=?) ORDER BY id DESC LIMIT 100',(brand,brand))],'audit':[dict(x) for x in c.execute('SELECT * FROM audit ORDER BY id DESC') if not brand or x['entity'] in ids][:100],'integrations':integrations.summary(c,brand)})
    if path=='/api/provider' and actor.startswith('PR-'):
-    return self.send(200,{'provider':public_provider(read(c,'providers',actor)),'handbook':integrations.HANDBOOK,'offers':[dict(x) for x in c.execute("SELECT j.id,j.brand,j.service,j.state,j.zip,j.requested,j.cost,j.dispatch_scope,CASE WHEN j.provider_id=? THEN j.status WHEN o.status='pending' THEN 'offered' ELSE 'backup' END AS status FROM jobs j LEFT JOIN job_offers o ON o.job_id=j.id AND o.provider_id=? WHERE (j.provider_id=? AND j.status IN ('offered','assigned','in_progress')) OR (o.status IN ('pending','backup') AND j.status IN ('offered','assigned'))",(actor,actor,actor))]})
+    return self.send(200,{'provider':public_provider(read(c,'providers',actor)),'handbook':integrations.handbook(read(c,'providers',actor)['brand']),'offers':[dict(x) for x in c.execute("SELECT j.id,j.brand,j.service,j.state,j.zip,j.requested,j.cost,j.dispatch_scope,CASE WHEN j.provider_id=? THEN j.status WHEN o.status='pending' THEN 'offered' ELSE 'backup' END AS status FROM jobs j LEFT JOIN job_offers o ON o.job_id=j.id AND o.provider_id=? WHERE (j.provider_id=? AND j.status IN ('offered','assigned','in_progress')) OR (o.status IN ('pending','backup') AND j.status IN ('offered','assigned'))",(actor,actor,actor))]})
   self.send(403,{'error':'Access denied'})
  def do_POST(self):
   try:
    require(self.headers.get('Content-Type','').split(';')[0]=='application/json','JSON required')
    n=int(self.headers.get('Content-Length','0'));require(0<n<=8192,'Invalid request size');d=json.loads(self.rfile.read(n));require(isinstance(d,dict),'Object required')
    with db() as c:
-    c.execute('BEGIN IMMEDIATE');result=route(c,urlparse(self.path).path,d,self.actor(c))
+    c.execute('BEGIN IMMEDIATE');brand,path=scoped_path(urlparse(self.path).path);actor=scoped_actor(c,self.actor(c),brand);guard_brand(c,brand,path,d,actor);result=route(c,path,d,actor)
    self.send(200,result)
   except (Problem,ValueError,sqlite3.IntegrityError) as e:self.send(400,{'error':str(e) if isinstance(e,Problem) else 'Invalid or duplicate data'})
   except Exception:self.send(500,{'error':'Server error'})
