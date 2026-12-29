@@ -137,6 +137,8 @@ def scoped_actor(c,actor,brand):
  if brand and actor.startswith('PR-') and read(c,'providers',actor)['brand']!=brand:return 'public'
  return actor
 def guard_brand(c,brand,path,d,actor):
+ if path=='/api/enrollment/review':
+  require(brand=='BMS' and actor=='owner','BMS owner access required')
  if not brand:return
  if actor=='public' and path not in ('/api/public-apply','/api/apply','/api/request','/api/public-request'):raise Problem('Access denied')
  if path in ('/api/apply','/api/public-apply','/api/request','/api/public-request'):
@@ -181,13 +183,13 @@ def eligible(p,j,c=None):
  valid=p['status']=='active' and p['available']==1 and bool(p['expiry']) and p['expiry']>=date.today().isoformat() and all(p[k]==j[k] for k in ('brand','service','state','zip')) and p['rate']==j['cost']
  if p['brand']=='BMS':valid=valid and bms_network.ready(p) and (c is None or not bms_network.same_window_conflict(c,p,j))
  return valid
-def applicant_details(c,id,d):
+def applicant_values(d):
  for key in ('business_phone','credential_type','credential_authority','declared_expiry'):require(isinstance(d.get(key,''),str),'Invalid '+key)
  phone=d.get('business_phone','').strip();require(not phone or re.fullmatch(r'[+0-9(). -]{7,24}',phone),'Invalid business phone')
  typ=d.get('credential_type','').strip();authority=d.get('credential_authority','').strip();expiry=d.get('declared_expiry','').strip()
  require(len(typ)<=80 and len(authority)<=100,'Credential detail too long')
  if expiry:require(date.fromisoformat(expiry)>=date.today(),'Declared credential has expired')
- c.execute('UPDATE providers SET business_phone=?,credential_type=?,credential_authority=?,declared_expiry=? WHERE id=?',(phone or None,typ or None,authority or None,expiry or None,id))
+ values={'business_phone':phone or None,'credential_type':typ or None,'credential_authority':authority or None,'declared_expiry':expiry or None}
  if d.get('brand')=='BMS':
   def optional(k,n):
    value=d.get(k,'');require(isinstance(value,str) and len(value.strip())<=n,'Invalid '+k);return value.strip() or None
@@ -195,7 +197,53 @@ def applicant_details(c,id,d):
   if website:
    u=urlparse(website);require(u.scheme=='https' and u.hostname and not u.username and not u.password,'Business website must be HTTPS')
   insurance=optional('insurance_declared',40);require(not insurance or insurance in ('Insured','Not insured','To discuss'),'Invalid insurance declaration')
-  c.execute('UPDATE providers SET contact_name=?,business_website=?,insurance_declared=?,application_notes=? WHERE id=?',(optional('contact_name',120),website,insurance,optional('application_notes',300),id))
+  values.update(contact_name=optional('contact_name',120),business_website=website,insurance_declared=insurance,application_notes=optional('application_notes',300))
+ return values
+def applicant_details(c,id,d):
+ values=applicant_values(d)
+ c.execute('UPDATE providers SET '+','.join(k+'=?' for k in values)+' WHERE id=?',(*values.values(),id))
+
+def quarantine_enrollment(c,d,company,email,b,s,st,z):
+ # Public submissions remain outside the provider roster and integration outbox.
+ values=applicant_values(d)
+ values.update(brand=b,service=s,state=st,zip=z,company=company,email=email,consent=True)
+ key=bms_network.digest([email,s,st,z])
+ email_hash=bms_network.digest(email)
+ if c.execute('SELECT 1 FROM providers WHERE brand=? AND email=? AND service=? AND state=? AND zip=?',(b,email,s,st,z)).fetchone():
+  return
+ if c.execute('SELECT 1 FROM bms_enrollment_review WHERE identity_key=?',(key,)).fetchone():return
+ require(c.execute('SELECT COUNT(*) FROM bms_enrollment_review').fetchone()[0]<1000,'Enrollment is temporarily at capacity; contact BMS')
+ require(c.execute("SELECT COUNT(*) FROM bms_enrollment_review WHERE email_hash=? AND created_at>=datetime('now','-1 day')",(email_hash,)).fetchone()[0]<5,'Daily enrollment limit reached; contact BMS')
+ id=uid('EN')
+ c.execute('INSERT INTO bms_enrollment_review(id,identity_key,payload,email_hash) VALUES(?,?,?,?)',(id,key,json.dumps(values),email_hash))
+
+def review_enrollment(c,d,actor):
+ require(actor=='owner','BMS owner access required')
+ require(set(d)<={'id','action','reference','verified'},'Invalid review data')
+ id=clean(d,'id');action=enum(d,'action',['accept','discard'])
+ record=c.execute('SELECT payload FROM bms_enrollment_review WHERE id=?',(id,)).fetchone()
+ require(record is not None,'Application already reviewed or not found')
+ if action=='discard':
+  c.execute('DELETE FROM bms_enrollment_review WHERE id=?',(id,));audit(c,id,'enrollment_discarded',actor);return {'message':'Unverified application discarded.'}
+ require(d.get('verified') is True,'Confirm direct contact identity and permission before CRM sync')
+ ref=clean(d,'reference',160)
+ v=json.loads(record['payload']);b,s,st,z=coverage(v);email=valid_email(v);company=clean(v,'company')
+ require(b=='BMS','BMS review only')
+ rows=c.execute('SELECT id,company,email FROM providers WHERE brand=? AND service=? AND state=? AND zip=?',(b,s,st,z)).fetchall()
+ existing=next((r for r in rows if r['email']==email),None)
+ if existing:
+  require(bms_network.normalize(existing['company'])==bms_network.normalize(company),'Existing identity mismatch; reconcile manually')
+  c.execute('DELETE FROM bms_enrollment_review WHERE id=?',(id,));audit(c,id,'enrollment_duplicate_reviewed',actor);return {'message':'Existing provider retained. No duplicate or new notification.'}
+ require(not any(bms_network.normalize(r['company'])==bms_network.normalize(company) for r in rows),'Similar business already exists; reconcile contact manually')
+ pid=uid('PR')
+ c.execute('INSERT INTO providers(id,brand,company,email,service,state,zip) VALUES(?,?,?,?,?,?,?)',(pid,b,company,email,s,st,z))
+ # Normalized nullable optional fields are reconstructed only after contact verification.
+ applicant_details(c,pid,{k:(value if value is not None else '') for k,value in v.items()})
+ c.execute('DELETE FROM bms_enrollment_review WHERE id=?',(id,))
+ audit(c,id,'enrollment_contact_verified:'+ref,actor)
+ audit(c,pid,'applied',actor)
+ return {'id':pid,'message':'Contact verified and application queued for CRM review. Not approved or eligible for dispatch.'}
+
 def broadcast(c,j,actor,scope=None):
  ps=[dict(p) for p in c.execute("SELECT * FROM providers WHERE brand=? AND service=? AND state=? AND zip=? AND status='active' AND available=1 AND rate=?",(j['brand'],j['service'],j['state'],j['zip'],j['cost']))]
  ps=[p for p in ps if eligible(p,j,c)]
@@ -208,8 +256,12 @@ def broadcast(c,j,actor,scope=None):
  c.execute("UPDATE jobs SET provider_id=NULL,status='offered',dispatch_scope=? WHERE id=?",(scope or j.get('dispatch_scope') or j['service'],j['id']))
  audit(c,j['id'],'broadcast',actor);return len(ps)
 def route(c,path,d,actor):
- if path in ('/api/public-apply','/api/public-request') and d.get('brand')=='BMS':
-  require(bms_network.enabled(MODE),'BMS self-service enrollment and intake are not yet open')
+ if path=='/api/enrollment/review':
+  return review_enrollment(c,d,actor)
+ if path=='/api/public-apply' and d.get('brand')=='BMS':
+  require(bms_network.enrollment_enabled(MODE),'BMS self-service enrollment is not yet open')
+ if path=='/api/public-request' and d.get('brand')=='BMS':
+  require(bms_network.enabled(MODE),'BMS customer intake is not yet open')
  if MODE=='pilot' and path in ('/api/apply','/api/request'):
   require(actor in ('staff','owner'),'Closed pilot: staff-assisted intake only')
 
@@ -217,11 +269,15 @@ def route(c,path,d,actor):
   require(actor=='public','Use staff intake when signed in')
   require(not d.get('website_extra'),'Invalid application')
   require(set(d)<=set(('brand service state zip consent company email website_extra business_phone credential_type credential_authority declared_expiry'+(' contact_name business_website insurance_declared application_notes' if d.get('brand')=='BMS' else '')).split()),'Only basic business contact and coverage details accepted')
-  require(c.execute("SELECT COUNT(*) FROM audit WHERE action='public_application_attempt' AND at>=datetime('now','-1 day')").fetchone()[0]<200,'Application limit reached; please contact the company directly')
+  require(c.execute("SELECT COUNT(*) FROM audit WHERE action=? AND at>=datetime('now','-1 day')",("bms_public_application_attempt" if d.get("brand")=="BMS" and MODE=="pilot" else "public_application_attempt",)).fetchone()[0]<200,'Application limit reached; please contact the company directly')
   b,s,st,z=coverage(d);require(s!='Office rental','Office rental is not a nationwide provider category')
   require(d.get('consent') is True,'Consent required');email=valid_email(d);company=clean(d,'company')
   if b=='BMS':
    clean(d,'contact_name',120);clean(d,'business_phone',24)
+   if MODE=='pilot':
+    audit(c,uid('IN'),'bms_public_application_attempt','public')
+    quarantine_enrollment(c,d,company,email,b,s,st,z)
+    return {'message':'Application received for contact and qualification review. Do not send sensitive documents. No approval or assignment is guaranteed.'}
    # Similar business + identical service/territory with changed contact needs review, not a second active provider.
    similar=c.execute('SELECT company,email FROM providers WHERE brand=? AND service=? AND state=? AND zip=?',(b,s,st,z)).fetchall()
    if any(bms_network.normalize(x['company'])==bms_network.normalize(company) and x['email']!=email for x in similar):
@@ -411,14 +467,14 @@ class Handler(BaseHTTPRequestHandler):
   if path in ('/bms-logo.jpg','/qnp-logo.jpg'):
    return self.send(200,base64.b64decode((BASE/(path[1:-4]+'.b64')).read_text()),'image/jpeg')
   if path=='/health':return self.send(200,{'status':'ok','mode':MODE,'snapshot_restore_check':BACKUP_STATUS})
-  if path=='/api/options':return self.send(200,{'services':({brand:SERVICES[brand]} if brand else SERVICES),'states':sorted(STATES),'mode':MODE,'bms_public_intake':bms_network.enabled(MODE),'bms_handbook_version':bms_network.HANDBOOK_VERSION})
+  if path=='/api/options':return self.send(200,{'services':({brand:SERVICES[brand]} if brand else SERVICES),'states':sorted(STATES),'mode':MODE,'bms_public_intake':bms_network.enabled(MODE),'bms_public_enrollment':bms_network.enrollment_enabled(MODE),'bms_handbook_version':bms_network.HANDBOOK_VERSION})
   with db() as c:
    actor=scoped_actor(c,self.actor(c),brand)
    if path=='/api/staff' and actor in ('staff','owner'):
     providers=[public_provider(dict(x)) for x in c.execute('SELECT * FROM providers WHERE (? IS NULL OR brand=?)',(brand,brand))]
     jobs=[dict(x) for x in c.execute('SELECT * FROM jobs WHERE (? IS NULL OR brand=?)',(brand,brand))]
     ids={x['id'] for x in providers+jobs};jobids={x['id'] for x in jobs}
-    return self.send(200,{'role':actor,'brand':brand,'providers':providers,'jobs':jobs,'job_offers':[dict(x) for x in c.execute('SELECT * FROM job_offers ORDER BY responded_at,id') if x['job_id'] in jobids],'financial_events':[dict(x) for x in c.execute('SELECT * FROM financial_events WHERE (? IS NULL OR brand=?) ORDER BY id DESC LIMIT 100',(brand,brand))],'audit':[dict(x) for x in c.execute('SELECT * FROM audit ORDER BY id DESC') if not brand or x['entity'] in ids][:100],'integrations':integrations.summary(c,brand)})
+    return self.send(200,{'role':actor,'brand':brand,'providers':providers,'jobs':jobs,'job_offers':[dict(x) for x in c.execute('SELECT * FROM job_offers ORDER BY responded_at,id') if x['job_id'] in jobids],'financial_events':[dict(x) for x in c.execute('SELECT * FROM financial_events WHERE (? IS NULL OR brand=?) ORDER BY id DESC LIMIT 100',(brand,brand))],'audit':[dict(x) for x in c.execute('SELECT * FROM audit ORDER BY id DESC') if not brand or x['entity'] in ids][:100],'integrations':integrations.summary(c,brand),**({'enrollment_review':[dict(id=x['id'],created_at=x['created_at'],**json.loads(x['payload'])) for x in c.execute('SELECT id,created_at,payload FROM bms_enrollment_review ORDER BY created_at,id LIMIT 1000')]} if brand=='BMS' and actor=='owner' else {})})
    if path=='/api/provider' and actor.startswith('PR-'):
     p=public_provider(read(c,'providers',actor))
     if p['brand']=='BMS':
