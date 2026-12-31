@@ -158,5 +158,10 @@
     "id": "translation-sworn",
     "label": "Country-specific sworn translation inquiry",
     "family": "translation"
+  },
+  {
+    "id": "document-preparation",
+    "label": "Non-lawyer document preparation inquiry",
+    "family": "other"
   }
 ]

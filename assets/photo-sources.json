@@ -28,5 +28,17 @@
   "executive-stay.jpg": {
     "source": "https://www.pexels.com/photo/interior-of-a-hotel-room-5883728/",
     "license": "Pexels License"
+  },
+  "facilities-coordination-hero.webp": {
+    "source": "AI-generated editorial illustration",
+    "usage": "Illustrative commercial facility scene; not a photograph of BMS staff or a specific client or property."
+  },
+  "crew-recruitment-hero.webp": {
+    "source": "AI-generated editorial illustration",
+    "usage": "Illustrative service crew scene; not BMS employees or confirmed providers."
+  },
+  "bms-logo-cropped.webp": {
+    "source": "assets/IMG_5310.jpg",
+    "usage": "Existing official logo cropped for navigation; brand artwork unchanged."
   }
 }
