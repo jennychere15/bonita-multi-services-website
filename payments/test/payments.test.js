@@ -272,7 +272,7 @@ test('live preparation shows the correct environment and blocks checkout before 
 test('live checkout and signed events require matching live objects; sandbox events cannot fulfill', async t => {
   const f = fixture({ paymentMode: 'live', livePaymentsEnabled: true }); t.after(() => f.db.close());
   const p = await f.provider(), j = await f.job(p); f.connect(p); await f.approve(j);
-  f.stripe.checkout.sessions.create = async () => ({ id: 'cs_live_bms', url: 'https://checkout.stripe.com/live', livemode: true });
+  f.stripe.checkout.sessions.create = async () => ({ id: 'cs_live_bms', url: 'https://checkout.stripe.com/live', livemode: true, payment_method_types: ['us_bank_account'] });
   f.stripe.paymentIntents.retrieve = async () => ({ id: 'pi_live_bms', livemode: true, status: 'succeeded', amount_received: 30000, currency: 'usd', application_fee_amount: 6500, metadata: { bms_job_id: j.id } });
   await f.checkout(j);
   const payload = { id: 'cs_live_bms', metadata: { bms_job_id: j.id }, client_reference_id: j.id, amount_total: 30000, currency: 'usd', payment_status: 'paid', payment_intent: 'pi_live_bms' };
@@ -287,7 +287,7 @@ test('live v2 providers need active v2 merchant capability and the agreed respon
   f.db.prepare("UPDATE providers SET account_kind='v2'").run();
   let v2 = { id: 'acct_provider', livemode: true, dashboard: 'full', identity: { country: 'us' }, defaults: { responsibilities: { fees_collector: 'stripe', losses_collector: 'stripe' } }, configuration: { merchant: { capabilities: { card_payments: { status: 'pending' } } } } };
   f.stripe.v2.core.accounts.retrieve = async () => v2;
-  f.stripe.checkout.sessions.create = async () => ({ id: 'cs_live_bms', url: 'https://checkout.stripe.com/live', livemode: true });
+  f.stripe.checkout.sessions.create = async () => ({ id: 'cs_live_bms', url: 'https://checkout.stripe.com/live', livemode: true, payment_method_types: ['us_bank_account'] });
   assert.equal((await f.checkout(j)).r.status, 409);
   v2.configuration.merchant.capabilities.card_payments.status = 'active';
   v2.defaults.responsibilities.losses_collector = 'application';
@@ -326,4 +326,11 @@ test('provider cannot issue a new checkout without active bank debit capability'
   f.setAccount({...goodAccount,capabilities:{card_payments:'active',us_bank_account_ach_payments:'inactive'}});
   assert.equal((await f.checkout(j)).r.status,409);
   assert.equal(f.calls.filter(x=>x[0]==='checkout').length,0);
+});
+
+test('provider never publishes a new link when Stripe unexpectedly returns cards', async t => {
+  const f=fixture(); t.after(()=>f.db.close()); const p=await f.provider(),j=await f.job(p); f.connect(p); await f.approve(j);
+  f.stripe.checkout.sessions.create=async()=>({id:'cs_wrong',url:'https://checkout.stripe.com/wrong',livemode:false,payment_method_types:['card','us_bank_account']});
+  assert.equal((await f.checkout(j)).r.status,409);
+  assert.equal(f.db.prepare('SELECT checkout_id FROM jobs').get().checkout_id,null);
 });
