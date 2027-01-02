@@ -1,0 +1,19 @@
+name: BMS online ACH QA
+on:
+  push:
+    branches: [qa/bms-online-ach-policy-20270102]
+permissions:
+  contents: read
+jobs:
+  payment-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: payments
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts --no-audit
+      - run: node --test test/payments.test.js test/consulting.test.js test/notary.test.js test/rooms.test.js test/environment.test.js
