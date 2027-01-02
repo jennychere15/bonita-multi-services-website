@@ -27,10 +27,13 @@ export function accountReady(account) {
     account.capabilities?.card_payments === 'active' && dashboard === 'full' &&
     payer === 'account' && losses === 'stripe';
 }
+export const onlyAch = types => Array.isArray(types) && types.length === 1 && types[0] === 'us_bank_account';
+export const directAchParams = live => live ? { payment_method_configuration: 'pmc_1UtTyGQhdCDcrQgcVcWu3uVg' } : { payment_method_types: ['us_bank_account'] };
+export const requiresAch = params => onlyAch(params.payment_method_types) || params.payment_method_configuration === 'pmc_1UtTyGQhdCDcrQgcVcWu3uVg';
 export function checkoutParams(job, baseUrl) {
   requireCondition(job.approved && ['approved', 'checkout_open'].includes(job.status), 'The provider must approve this quote before payment.', 409);
   return {
-    mode: 'payment', client_reference_id: job.id,
+    mode: 'payment', payment_method_types: ['us_bank_account'], client_reference_id: job.id,
     integration_identifier: 'bms-provider-' + Array.from(randomBytes(8), b => String.fromCharCode(97 + b % 26)).join(''),
     line_items: [{ quantity: 1, price_data: { currency: 'usd', unit_amount: job.amount,
       product_data: { name: job.title } } }],

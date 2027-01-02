@@ -1,5 +1,5 @@
 import { randomUUID, randomBytes } from 'node:crypto';
-import { hash, token, text, requireCondition } from './domain.js';
+import { hash, token, text, requireCondition, onlyAch, directAchParams, requiresAch } from './domain.js';
 import { validEmail } from './notifications.js';
 
 // Consulting uses the existing BMS direct-services Stripe account and signed
@@ -38,22 +38,24 @@ export function createConsultingRoutes({db, stripe, config, adminAuth, body, not
   if(invoice.checkout_id){
    const current=await stripe.checkout.sessions.retrieve(invoice.checkout_id);
    requireCondition(current.livemode===(config.paymentMode==='live'),'Unexpected payment environment.',409);
-   if(current.status==='open')return {url:invoice.checkout_url};
+   if(current.status==='open'){if(requiresAch(JSON.parse(invoice.checkout_params||'{}')))requireCondition(onlyAch(current.payment_method_types),'This checkout is not ACH-only. Contact BMS.',409);return {url:invoice.checkout_url};}
    requireCondition(current.status==='expired','Payment is complete or processing. Refresh your portal.',409);
    run("UPDATE consulting_invoices SET checkout_id=NULL,checkout_url=NULL,checkout_params=NULL,attempt=attempt+1,status='due' WHERE id=? AND status<>'paid'",invoice.id);
    invoice=one('SELECT * FROM consulting_invoices WHERE id=?',invoice.id);
   }
   requireCondition(!p.service.startsWith('Notary & Apostille'),'Notary payments now use the BMS Notary Network portal. Contact BMS to migrate this quote.',409);
   let params=invoice.checkout_params?JSON.parse(invoice.checkout_params):{
-   mode:'payment',customer_email:p.email,client_reference_id:invoice.id,
+   mode:'payment',...directAchParams(config.paymentMode==='live'),customer_email:p.email,client_reference_id:invoice.id,
    metadata:{bms_consulting_invoice:invoice.id},payment_intent_data:{metadata:{bms_consulting_invoice:invoice.id}},
    line_items:[{quantity:1,price_data:{currency:'usd',unit_amount:invoice.amount,product_data:{name:(p.service.startsWith('Notary & Apostille')?'BMS Notary & Apostille — ':'BMS Consulting — ')+invoice.title,description:invoice.scope.slice(0,450)}}}],
    expires_at:Math.floor(now()/1000)+86400,success_url:config.baseUrl+'/client-portal?payment=received',cancel_url:config.baseUrl+'/client-portal?payment=cancelled',
    integration_identifier:'bms_consulting_'+Array.from(randomBytes(8),b=>String.fromCharCode(97+b%26)).join('')
   };
   if(!invoice.checkout_params){run('UPDATE consulting_invoices SET checkout_params=COALESCE(checkout_params,?) WHERE id=?',JSON.stringify(params),invoice.id);params=JSON.parse(one('SELECT checkout_params FROM consulting_invoices WHERE id=?',invoice.id).checkout_params);}
-  const s=await stripe.checkout.sessions.create(params,{idempotencyKey:'bms-consult-'+invoice.id+'-'+invoice.attempt});
+  requireCondition(requiresAch(params),'A legacy checkout attempt requires administrative review before a new ACH link can be issued.',409);
+   const s=await stripe.checkout.sessions.create(params,{idempotencyKey:'bms-consult-'+invoice.id+'-'+invoice.attempt});
   requireCondition(s.livemode===(config.paymentMode==='live')&&s.url?.startsWith('https://checkout.stripe.com/'),'Unexpected checkout response.',502);
+   requireCondition(onlyAch(s.payment_method_types),'Stripe did not return an ACH-only checkout. No link was issued. Contact BMS.',409);
   run("UPDATE consulting_invoices SET checkout_id=?,checkout_url=?,status='open' WHERE id=? AND status<>'paid'",s.id,s.url,invoice.id);
   return {url:s.url};
  }
