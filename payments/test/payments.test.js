@@ -7,7 +7,7 @@ import { accountReady, hash, quote } from '../src/domain.js';
 
 const base = 'http://localhost:4242';
 const goodAccount = { id: 'acct_provider', country: 'US', charges_enabled: true, payouts_enabled: true,
-  capabilities: { card_payments: 'active' }, controller: { stripe_dashboard: { type: 'full' }, fees: { payer: 'account' }, losses: { payments: 'stripe' } } };
+  capabilities: { card_payments: 'active', us_bank_account_ach_payments: 'active' }, controller: { stripe_dashboard: { type: 'full' }, fees: { payer: 'account' }, losses: { payments: 'stripe' } } };
 function fixture(overrides = {}) {
   const db = openStore(), calls = [], sdk = new Stripe('sk_test_fixture');
   let account = structuredClone(goodAccount), sessionStatus = 'open';
@@ -18,8 +18,8 @@ function fixture(overrides = {}) {
     v2: { core: { accounts: { create: async (...args) => { calls.push(['account', ...args]); return { id: 'acct_provider', livemode: false }; } },
       accountLinks: { create: async (...args) => { calls.push(['link', ...args]); return { url: 'https://connect.stripe.com/setup/test' }; } } } },
     checkout: { sessions: {
-      create: async (...args) => { calls.push(['checkout', ...args]); return { id: 'cs_test_bms', url: 'https://checkout.stripe.com/test', livemode: false }; },
-      retrieve: async () => ({ id: 'cs_test_bms', livemode: false, status: sessionStatus, url: 'https://checkout.stripe.com/test' })
+      create: async (...args) => { calls.push(['checkout', ...args]); return { id: 'cs_test_bms', url: 'https://checkout.stripe.com/test', livemode: false, payment_method_types: ['us_bank_account'] }; },
+      retrieve: async () => ({ id: 'cs_test_bms', livemode: false, status: sessionStatus, url: 'https://checkout.stripe.com/test', payment_method_types: ['us_bank_account'] })
     } },
     paymentIntents: { retrieve: async (...args) => { calls.push(['intent', ...args]); const j = db.prepare('SELECT * FROM jobs').get(); return {
       id: 'pi_test_bms', livemode: false, status: 'succeeded', amount_received: j.amount, currency: 'usd', application_fee_amount: j.fee, metadata: { bms_job_id: j.id }
@@ -147,7 +147,7 @@ test('customer cannot pay before approval, or alter the approved amount, fee or 
   assert.equal(call[1].payment_intent_data.application_fee_amount, 6500);
   assert.equal(call[2].stripeAccount, 'acct_provider');
   assert.equal('transfer_data' in call[1].payment_intent_data, false);
-  assert.equal('payment_method_types' in call[1], false);
+  assert.deepEqual(call[1].payment_method_types, ['us_bank_account']);
   assert.match(call[1].integration_identifier, /^bms-provider-[a-z]{8}$/);
   await f.checkout(j); assert.equal(f.calls.filter(x => x[0] === 'checkout').length, 1);
 });
@@ -272,7 +272,7 @@ test('live preparation shows the correct environment and blocks checkout before 
 test('live checkout and signed events require matching live objects; sandbox events cannot fulfill', async t => {
   const f = fixture({ paymentMode: 'live', livePaymentsEnabled: true }); t.after(() => f.db.close());
   const p = await f.provider(), j = await f.job(p); f.connect(p); await f.approve(j);
-  f.stripe.checkout.sessions.create = async () => ({ id: 'cs_live_bms', url: 'https://checkout.stripe.com/live', livemode: true });
+  f.stripe.checkout.sessions.create = async () => ({ id: 'cs_live_bms', url: 'https://checkout.stripe.com/live', livemode: true, payment_method_types: ['us_bank_account'] });
   f.stripe.paymentIntents.retrieve = async () => ({ id: 'pi_live_bms', livemode: true, status: 'succeeded', amount_received: 30000, currency: 'usd', application_fee_amount: 6500, metadata: { bms_job_id: j.id } });
   await f.checkout(j);
   const payload = { id: 'cs_live_bms', metadata: { bms_job_id: j.id }, client_reference_id: j.id, amount_total: 30000, currency: 'usd', payment_status: 'paid', payment_intent: 'pi_live_bms' };
@@ -287,7 +287,7 @@ test('live v2 providers need active v2 merchant capability and the agreed respon
   f.db.prepare("UPDATE providers SET account_kind='v2'").run();
   let v2 = { id: 'acct_provider', livemode: true, dashboard: 'full', identity: { country: 'us' }, defaults: { responsibilities: { fees_collector: 'stripe', losses_collector: 'stripe' } }, configuration: { merchant: { capabilities: { card_payments: { status: 'pending' } } } } };
   f.stripe.v2.core.accounts.retrieve = async () => v2;
-  f.stripe.checkout.sessions.create = async () => ({ id: 'cs_live_bms', url: 'https://checkout.stripe.com/live', livemode: true });
+  f.stripe.checkout.sessions.create = async () => ({ id: 'cs_live_bms', url: 'https://checkout.stripe.com/live', livemode: true, payment_method_types: ['us_bank_account'] });
   assert.equal((await f.checkout(j)).r.status, 409);
   v2.configuration.merchant.capabilities.card_payments.status = 'active';
   v2.defaults.responsibilities.losses_collector = 'application';
@@ -319,4 +319,18 @@ test('intake administration requires sign-in and never exposes saved inquiry det
  const cookie=await f.login();const view=await f.request('/api/admin/intake-sync',{cookie});assert.equal(view.r.status,200);assert.equal(view.result.inquiries[0].id,inquiry.result.id);assert.equal(view.result.recent[0].status,'pending');
  assert.equal((await f.request('/api/admin/intake-sync/reconcile',{cookie,origin:'https://evil.example',data:{}})).r.status,403);
  assert.equal((await f.request('/api/admin/intake-sync/reconcile',{cookie,data:{id:inquiry.result.id,leadId:'lead_unknown',taskId:'task_unknown'}})).r.status,409);
+});
+
+test('provider cannot issue a new checkout without active bank debit capability', async t => {
+  const f=fixture(); t.after(()=>f.db.close()); const p=await f.provider(), j=await f.job(p); f.connect(p); await f.approve(j);
+  f.setAccount({...goodAccount,capabilities:{card_payments:'active',us_bank_account_ach_payments:'inactive'}});
+  assert.equal((await f.checkout(j)).r.status,409);
+  assert.equal(f.calls.filter(x=>x[0]==='checkout').length,0);
+});
+
+test('provider never publishes a new link when Stripe unexpectedly returns cards', async t => {
+  const f=fixture(); t.after(()=>f.db.close()); const p=await f.provider(),j=await f.job(p); f.connect(p); await f.approve(j);
+  f.stripe.checkout.sessions.create=async()=>({id:'cs_wrong',url:'https://checkout.stripe.com/wrong',livemode:false,payment_method_types:['card','us_bank_account']});
+  assert.equal((await f.checkout(j)).r.status,409);
+  assert.equal(f.db.prepare('SELECT checkout_id FROM jobs').get().checkout_id,null);
 });

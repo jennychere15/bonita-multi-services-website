@@ -1,7 +1,7 @@
 import { createIntakeSync } from './intake-sync.js';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { accountReady, checkoutParams, equal, hash, quote, requireCondition, text, token } from './domain.js';
+import { accountReady, checkoutParams, equal, hash, quote, requireCondition, text, token, onlyAch, requiresAch } from './domain.js';
 import { createNotifications, validEmail } from './notifications.js';
 import { bindEnvironment } from './environment.js';
 import { createRoomRoutes } from './rooms.js';
@@ -256,6 +256,7 @@ export function createApp({ db, stripe, roomStripe = null, oauthStripe = stripe,
           const existing = await stripe.checkout.sessions.retrieve(j.checkout_id, {}, { stripeAccount: p.account_id });
           requireCondition(existing.livemode === environment.live, 'Unexpected Stripe payment mode.', 502);
           requireCondition(existing.status === 'open', 'This checkout has been completed or expired. Please contact BMS.', 409);
+          if (requiresAch(JSON.parse(j.checkout_params || '{}'))) requireCondition(onlyAch(existing.payment_method_types), 'This payment link does not offer ACH only. Contact BMS.', 409);
           return json({ url: existing.url });
         }
         // Persist exact parameters before the network request. Retries and concurrent requests share the same Stripe idempotency key and payload.
@@ -263,9 +264,13 @@ export function createApp({ db, stripe, roomStripe = null, oauthStripe = stripe,
         if(j.tier==='notary'){const q=one('SELECT service_total,government FROM notary_requests WHERE job_id=?',j.id);requireCondition(q,'Notary service pricing is unavailable.',409);paymentParams.line_items=[{quantity:1,price_data:{currency:'usd',unit_amount:q.service_total,product_data:{name:j.title,description:'Notary network service subtotal. BMS confirms scheduling separately.'}}},...(q.government?[{quantity:1,price_data:{currency:'usd',unit_amount:q.government,product_data:{name:'Government fees',description:'Pass-through funds collected for BMS to submit to the issuing authority; excluded from the service revenue split.'}}}]:[])];}
         run('UPDATE jobs SET checkout_params=COALESCE(checkout_params,?) WHERE id=?', JSON.stringify(paymentParams), j.id);
         const params = JSON.parse(one('SELECT checkout_params FROM jobs WHERE id=?', j.id).checkout_params);
+        requireCondition(onlyAch(params.payment_method_types), 'A legacy checkout attempt requires administrative review before a new ACH link can be issued.', 409);
+        const achAccount = await stripe.accounts.retrieve(p.account_id);
+        requireCondition(achAccount.capabilities?.us_bank_account_ach_payments === 'active', 'The assigned provider is not yet ready to accept ACH. Contact BMS.', 409);
         requireCondition(params.expires_at * 1000 > now() + 60000, 'This checkout invitation has expired. Please contact BMS for a refreshed quote.', 409);
         const session = await stripe.checkout.sessions.create(params, { stripeAccount: p.account_id, idempotencyKey: 'bms-checkout-' + j.id });
         requireCondition(session.livemode === environment.live, 'Unexpected Stripe payment mode.', 502);
+        requireCondition(onlyAch(session.payment_method_types) && session.url?.startsWith('https://checkout.stripe.com/'), 'Stripe did not return an ACH-only checkout. No link was issued. Contact BMS.', 409);
         run("UPDATE jobs SET checkout_id=?,checkout_url=?,status=CASE WHEN paid IS NULL THEN 'checkout_open' ELSE status END WHERE id=?", session.id, session.url, j.id);
         audit('checkout_created', j.id);
         return json({ url: session.url });
