@@ -1,0 +1,21 @@
+name: Room ACH isolated QA
+on:
+  push:
+    branches:
+      - qa/room-ach-only-20270102
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: payments
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts --no-audit
+      - run: node --test test/rooms.test.js
