@@ -2,6 +2,10 @@ import { createIntakeSync } from './intake-sync.js';
 import { randomUUID } from 'node:crypto';
 import { requireCondition } from './domain.js';
 import { validEmail } from './notifications.js';
+// Separate live BMS room checkout configuration; the account's default and other services are unchanged.
+const LIVE_ROOM_ACH_CONFIGURATION='pmc_1UtTyGQhdCDcrQgcVcWu3uVg';
+const onlyAch=types=>Array.isArray(types)&&types.length===1&&types[0]==='us_bank_account';
+const requiresAch=params=>params.payment_method_configuration===LIVE_ROOM_ACH_CONFIGURATION||onlyAch(params.payment_method_types);
 export function roomQuote(i, now=Date.now()) {
  const date=i.date;
  const parsed=typeof date==='string'?new Date(date+'T12:00:00Z'):new Date(NaN);
@@ -31,13 +35,19 @@ export function createRoomRoutes({db,stripe,config,adminAuth,body,notifications,
  const atomic=fn=>{db.exec('BEGIN IMMEDIATE');try{const value=fn();db.exec('COMMIT');return value;}catch(e){db.exec('ROLLBACK');throw e;}};
  async function checkout(r){
     requireCondition(r.reviewed_at || (!r.review_required && r.checkout_id), 'Record suitability, access, itemized scope and accepted terms before payment.', 409);
-    if(r.checkout_id){const s=await stripe.checkout.sessions.retrieve(r.checkout_id);requireCondition(s.status==='open','This checkout is closed. Review the reservation.',409);return {url:r.checkout_url,sessionId:r.checkout_id};}
+    if(r.checkout_id){const s=await stripe.checkout.sessions.retrieve(r.checkout_id);requireCondition(s.status==='open','This checkout is closed. Review the reservation.',409);if(requiresAch(JSON.parse(r.checkout_params||'{}')))requireCondition(onlyAch(s.payment_method_types),'This checkout is not ACH-only. Contact BMS administration.',409);return {url:r.checkout_url,sessionId:r.checkout_id};}
     atomic(()=>{requireCondition(!conflict(r),'This time is no longer available.',409);run("UPDATE room_bookings SET status='held' WHERE id=?",r.id);});
     // Keep inventory held on ambiguous network results; retry with the same idempotency key.
-    let params=r.checkout_params ? JSON.parse(r.checkout_params) : {mode:'payment',payment_method_types:['us_bank_account'],customer_email:r.email,client_reference_id:r.id,metadata:{bms_room_id:r.id},payment_intent_data:{metadata:{bms_room_id:r.id}},line_items:[{price_data:{currency:'usd',unit_amount:r.amount,product_data:{name:r.plan==='day'?'BMS Private Meeting Room — Full Day':'BMS Private Meeting Room — Hourly',description:describe(r)}},quantity:1}],expires_at:Math.floor(now()/1000)+1800,success_url:config.baseUrl+'/room-return?session_id={CHECKOUT_SESSION_ID}',cancel_url:config.baseUrl+'/room-return?cancelled=1&session_id={CHECKOUT_SESSION_ID}',integration_identifier:'bms_room_rentals_jthervil'};
+    let params=r.checkout_params ? JSON.parse(r.checkout_params) : {mode:'payment',...(config.paymentMode==='live'?{payment_method_configuration:LIVE_ROOM_ACH_CONFIGURATION}:{payment_method_types:['us_bank_account']}),customer_email:r.email,client_reference_id:r.id,metadata:{bms_room_id:r.id},payment_intent_data:{metadata:{bms_room_id:r.id}},line_items:[{price_data:{currency:'usd',unit_amount:r.amount,product_data:{name:r.plan==='day'?'BMS Private Meeting Room — Full Day':'BMS Private Meeting Room — Hourly',description:describe(r)}},quantity:1}],expires_at:Math.floor(now()/1000)+1800,success_url:config.baseUrl+'/room-return?session_id={CHECKOUT_SESSION_ID}',cancel_url:config.baseUrl+'/room-return?cancelled=1&session_id={CHECKOUT_SESSION_ID}',integration_identifier:'bms_room_rentals_jthervil'};
     if(!r.checkout_params){run('UPDATE room_bookings SET checkout_params=COALESCE(checkout_params,?) WHERE id=?',JSON.stringify(params),r.id);params=JSON.parse(one('SELECT checkout_params FROM room_bookings WHERE id=?',r.id).checkout_params);}
     const s=await stripe.checkout.sessions.create(params,{idempotencyKey:'bms-room-'+r.id});
-    requireCondition(s.livemode===(config.paymentMode==='live'),'Unexpected Stripe environment.',502);run('UPDATE room_bookings SET checkout_id=?,checkout_url=? WHERE id=?',s.id,s.url,r.id);notify(r,'payment_link','Complete your room reservation',[describe(r),(params.payment_method_types?.length===1&&params.payment_method_types[0]==='us_bank_account'?'Pay securely by ACH bank debit (no cards): ':'Complete payment securely: ')+s.url,'Your time is held while checkout is open and while payment is processing. Bank debits can take several business days. Your reservation is confirmed only after payment is verified; please do not submit a second payment or arrive without confirmation.','Optional upgrades are quoted separately.'],r.email);return {url:s.url,sessionId:s.id};
+    requireCondition(s.livemode===(config.paymentMode==='live'),'Unexpected Stripe environment.',502);
+    if(requiresAch(params)&&!onlyAch(s.payment_method_types)){
+      // Do not distribute a checkout URL that could take cards. Release only after a verified expiration.
+      try{const closed=await stripe.checkout.sessions.expire(s.id,{},{idempotencyKey:'room-ach-invalid-'+r.id});if(closed.status==='expired')run("UPDATE room_bookings SET status='expired',checkout_id=?,checkout_url=NULL WHERE id=? AND status='held'",s.id,r.id);}catch{/* Preserve the hold for staff review on an ambiguous response. */}
+      requireCondition(false,'Stripe did not return an ACH-only checkout. No link was sent; review the reservation.',409);
+    }
+    run('UPDATE room_bookings SET checkout_id=?,checkout_url=? WHERE id=?',s.id,s.url,r.id);notify(r,'payment_link','Complete your room reservation',[describe(r),(requiresAch(params)?'Pay securely by ACH bank debit (no cards): ':'Complete payment securely: ')+s.url,'Your time is held while checkout is open and while payment is processing. Bank debits can take several business days. Your reservation is confirmed only after payment is verified; please do not submit a second payment or arrive without confirmation.','Optional upgrades are quoted separately.'],r.email);return {url:s.url,sessionId:s.id};
  }
  async function webhook(request){
   requireCondition(stripe&&config.roomWebhookSecret,'Payment connection unavailable.',503);
